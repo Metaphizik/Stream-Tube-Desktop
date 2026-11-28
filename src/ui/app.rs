@@ -6,6 +6,7 @@ use crate::api::innertube;
 use crate::api::{auth, types::{PlaylistItem, VideoItem}};
 use crate::player::controller::{KeyboardFeedback, Player, new_tab_player, player, set_active_player, tab_players};
 use crate::player::view::PlayerView;
+use gpui_kit::component::tooltip::Tooltip;
 use crate::store;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 
@@ -552,6 +553,8 @@ struct Tab {
     /// left, so coming back resumes it with its queue (one player is shared)
     playback: Option<(String, Vec<crate::api::types::VideoItem>, Option<usize>, f64)>,
     pinned: bool,
+    /// the island (coloured tab group) this tab belongs to
+    island: Option<u32>,
     player: Option<Entity<Player>>,
     last_active: std::time::Instant,
     /// name of the video this tab shows, once it is known
@@ -570,11 +573,37 @@ impl Tab {
             history: Vec::new(),
             forward: Vec::new(),
             playback: None,
+            island: None,
             player: None,
             last_active: std::time::Instant::now(),
             title,
         }
     }
+}
+
+/// A named, coloured group of tabs kept together in the strip.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Island {
+    pub id: u32,
+    pub name: String,
+    /// index into `ISLAND_COLORS`
+    pub color: u8,
+}
+
+/// Eight colours: enough to tell islands apart without reading their names.
+const ISLAND_COLORS: [(&str, u32); 8] = [
+    ("Красный", 0xef4444),
+    ("Оранжевый", 0xf97316),
+    ("Жёлтый", 0xeab308),
+    ("Зелёный", 0x22c55e),
+    ("Бирюзовый", 0x14b8a6),
+    ("Синий", 0x3b82f6),
+    ("Фиолетовый", 0xa855f7),
+    ("Розовый", 0xec4899),
+];
+
+fn island_color(i: u8) -> Rgba {
+    rgb(ISLAND_COLORS[(i as usize) % ISLAND_COLORS.len()].1)
 }
 
 /// At most this many tabs; more would only hold pages nobody looks at.
@@ -780,6 +809,11 @@ pub struct AppView {
     tabs: Vec<Tab>,
     active_tab: usize,
     next_tab_id: u64,
+    /// coloured groups of tabs, drawn after the pinned tabs
+    islands: Vec<Island>,
+    next_island_id: u32,
+    /// islands folded into one small square (kept for the session only)
+    collapsed_islands: Vec<u32>,
     independent_tab_playback: bool,
     pub route: Route,
     /// space is down: released quickly it toggles pause, held it plays at 2x
@@ -1043,10 +1077,18 @@ impl AppView {
         if independent_tab_playback { first.player = Some(p.clone()); }
         tabs.push(first);
         next_tab_id += 1;
+        let mut islands = Self::load_islands();
+        Self::apply_island_tabs(&islands, &mut tabs);
+        // islands whose tabs did not come back have nothing to show
+        islands.retain(|i| tabs.iter().any(|t| t.island == Some(i.id)));
+        let next_island_id = islands.iter().map(|i| i.id).max().unwrap_or(0) + 1;
         Self {
             tabs,
             active_tab,
             next_tab_id,
+            islands,
+            next_island_id,
+            collapsed_islands: Vec::new(),
             independent_tab_playback,
             had_video: false,
             route: start,
@@ -1768,6 +1810,19 @@ impl AppView {
             self.switch_tab(to, window, cx);
         }
         let tab = self.tabs.remove(index);
+        // an island lives only while it still has tabs
+        {
+            let mut alive: Vec<u32> = self.tabs.iter().filter_map(|t| t.island).collect();
+            alive.sort_unstable();
+            alive.dedup();
+            let before = self.islands.len();
+            self.islands.retain(|i| alive.contains(&i.id));
+            if self.islands.len() != before {
+                let ids: Vec<u32> = self.islands.iter().map(|i| i.id).collect();
+                self.collapsed_islands.retain(|id| ids.contains(id));
+                self.save_islands();
+            }
+        }
         if let Some(player) = tab.player {
             if crate::ui::pip::owner(cx).as_ref() == Some(&player) {
                 if let Some(pip) = crate::ui::pip::handle(cx) {
@@ -1817,6 +1872,90 @@ impl AppView {
         }
     }
 
+    fn load_islands() -> Vec<Island> {
+        store::kv_get("islands")
+            .and_then(|s| serde_json::from_str::<Vec<Island>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Puts restored tabs back into the islands they were in last time.
+    fn apply_island_tabs(islands: &[Island], tabs: &mut [Tab]) {
+        if islands.is_empty() {
+            return;
+        }
+        let Some(saved) = store::kv_get("island_tabs").and_then(|s| serde_json::from_str::<Vec<(Route, u32)>>(&s).ok()) else {
+            return;
+        };
+        for tab in tabs.iter_mut() {
+            if let Some((_, id)) = saved.iter().find(|(r, _)| *r == tab.route) {
+                if islands.iter().any(|i| i.id == *id) {
+                    tab.island = Some(*id);
+                }
+            }
+        }
+    }
+
+    fn save_islands(&self) {
+        store::kv_set("islands", &serde_json::to_string(&self.islands).unwrap_or_default());
+        let mut map: Vec<(Route, u32)> = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if let Some(id) = tab.island {
+                let route = if i == self.active_tab { self.route.clone() } else { tab.route.clone() };
+                map.push((route, id));
+            }
+        }
+        store::kv_set("island_tabs", &serde_json::to_string(&map).unwrap_or_default());
+    }
+
+    fn assign_island(&mut self, index: usize, island: Option<u32>, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(index) else { return };
+        if tab.pinned {
+            return;
+        }
+        tab.island = island;
+        self.save_islands();
+        cx.notify();
+    }
+
+    /// Creates an island with the next colour in the palette and moves the tab into it.
+    fn new_island(&mut self, index: usize, cx: &mut Context<Self>) -> u32 {
+        let id = self.next_island_id;
+        self.next_island_id += 1;
+        let color = ((id - 1) % ISLAND_COLORS.len() as u32) as u8;
+        self.islands.push(Island { id, name: String::new(), color });
+        self.assign_island(index, Some(id), cx);
+        id
+    }
+
+    fn drop_island(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.islands.retain(|i| i.id != id);
+        self.collapsed_islands.retain(|i| *i != id);
+        for tab in self.tabs.iter_mut() {
+            if tab.island == Some(id) {
+                tab.island = None;
+            }
+        }
+        self.save_islands();
+        cx.notify();
+    }
+
+    /// Folds an island into one square; a folded island gives its pages back to
+    /// memory, keeping the route and the playback position so it resumes later.
+    fn toggle_island(&mut self, id: u32, cx: &mut Context<Self>) {
+        if let Some(pos) = self.collapsed_islands.iter().position(|i| *i == id) {
+            self.collapsed_islands.remove(pos);
+        } else {
+            self.collapsed_islands.push(id);
+            let active = self.active_tab;
+            for (i, tab) in self.tabs.iter_mut().enumerate() {
+                if i != active && tab.island == Some(id) {
+                    tab.page = None;
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn save_pinned_tabs(&self) {
         let pinned: Vec<Route> = self
             .tabs
@@ -1836,6 +1975,108 @@ impl AppView {
         }
     }
 
+    /// Small square standing for a whole island: its colour plus as much of the
+    /// name as fits. A click folds or unfolds it.
+    fn island_chip(&self, id: u32, cx: &mut Context<Self>) -> AnyElement {
+        let Some(isl) = self.islands.iter().find(|i| i.id == id).cloned() else {
+            return div().into_any_element();
+        };
+        let color = island_color(isl.color);
+        let collapsed = self.collapsed_islands.contains(&id);
+        let count = self.tabs.iter().filter(|t| t.island == Some(id)).count();
+        let shown: String = isl.name.chars().take(if collapsed { 4 } else { 5 }).collect();
+        let full = if isl.name.is_empty() {
+            format!("Остров · вкладок: {count}")
+        } else {
+            format!("{} · вкладок: {count}", isl.name)
+        };
+        div()
+            .id(("island-chip", id))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(30.))
+            .w(px(if shown.is_empty() { 30. } else { 56. }))
+            .rounded_lg()
+            .cursor_pointer()
+            .bg(color.opacity(0.16))
+            .hover(move |d| d.bg(color.opacity(0.28)))
+            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_island(id, cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.island_menu(id, ev.position, window, cx);
+                }),
+            )
+            .when(shown.is_empty(), |d| d.child(div().size(px(12.)).rounded_full().bg(color)))
+            .when(!shown.is_empty(), move |d| d.child(div().text_xs().text_color(color).child(shown.clone())))
+            .into_any_element()
+    }
+
+    fn island_menu(&mut self, id: u32, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let collapsed = self.collapsed_islands.contains(&id);
+        let mut items = vec![MenuItem::new(
+            "chevron-up",
+            if collapsed { "Развернуть" } else { "Свернуть" },
+            move |_, cx| {
+                if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                    app.update(cx, |a, cx| a.toggle_island(id, cx));
+                }
+            },
+        )];
+        let mut rename = MenuItem::new("pencil", "Переименовать…", move |window, cx| {
+            if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                app.update(cx, |a, cx| a.rename_island(id, window, cx));
+            }
+        });
+        rename.divider = true;
+        items.push(rename);
+        let mut first = true;
+        for (n, (label, _)) in ISLAND_COLORS.iter().enumerate() {
+            let color = n as u8;
+            let mut item = MenuItem::new("circle", format!("Цвет: {label}"), move |_, cx| {
+                if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                    app.update(cx, |a, cx| {
+                        if let Some(isl) = a.islands.iter_mut().find(|i| i.id == id) {
+                            isl.color = color;
+                        }
+                        a.save_islands();
+                        cx.notify();
+                    });
+                }
+            });
+            item.divider = first;
+            first = false;
+            items.push(item);
+        }
+        let mut remove = MenuItem::new("x", "Удалить остров", move |_, cx| {
+            if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                app.update(cx, |a, cx| a.drop_island(id, cx));
+            }
+        });
+        remove.divider = true;
+        items.push(remove);
+        open_menu(position, items, window, cx);
+    }
+
+    fn rename_island(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        prompt_text("Название острова", "до 5 символов", window, cx, move |name, _, cx| {
+            let name: String = name.trim().chars().take(12).collect();
+            if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                app.update(cx, |a, cx| {
+                    if let Some(isl) = a.islands.iter_mut().find(|i| i.id == id) {
+                        isl.name = name;
+                    }
+                    a.save_islands();
+                    cx.notify();
+                });
+            }
+        });
+    }
+
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.tabs.len() < 2 && !store::settings_snapshot().always_show_tab_bar {
             return None;
@@ -1853,7 +2094,59 @@ impl AppView {
             .border_b_1()
             .border_color(p.border)
             .overflow_x_scroll();
-        for i in 0..self.tabs.len() {
+        // pinned tabs first, then every island, then the lone tabs
+        enum Entry {
+            Tab(usize, Option<u32>, bool),
+            Chip(u32),
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if tab.pinned {
+                entries.push(Entry::Tab(i, None, false));
+            }
+        }
+        for isl in self.islands.clone() {
+            let members: Vec<usize> = (0..self.tabs.len())
+                .filter(|&i| !self.tabs[i].pinned && self.tabs[i].island == Some(isl.id))
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            if self.collapsed_islands.contains(&isl.id) {
+                entries.push(Entry::Chip(isl.id));
+                // the tab being watched stays visible, otherwise it is not clear
+                // which page is on screen
+                if members.contains(&self.active_tab) {
+                    entries.push(Entry::Tab(self.active_tab, Some(isl.id), false));
+                }
+                continue;
+            }
+            let n_members = members.len();
+            for (n, i) in members.into_iter().enumerate() {
+                // an island of one tab needs no square of its own
+                entries.push(Entry::Tab(i, Some(isl.id), n == 0 && n_members > 1));
+            }
+        }
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let grouped = tab.island.map_or(false, |id| self.islands.iter().any(|i| i.id == id));
+            if !tab.pinned && !grouped {
+                entries.push(Entry::Tab(i, None, false));
+            }
+        }
+        for entry in entries {
+            let (i, island_of, first_of_island) = match entry {
+                Entry::Chip(isl_id) => {
+                    strip = strip.child(self.island_chip(isl_id, cx));
+                    continue;
+                }
+                Entry::Tab(i, island, first) => (i, island, first),
+            };
+            let island_hex = island_of.and_then(|id| self.islands.iter().find(|i| i.id == id).map(|i| i.color));
+            if first_of_island {
+                if let Some(isl_id) = island_of {
+                    strip = strip.child(self.island_chip(isl_id, cx));
+                }
+            }
             let active = i == self.active_tab;
             let pinned = self.tabs[i].pinned;
             let route = if active { self.route.clone() } else { self.tabs[i].route.clone() };
@@ -1910,6 +2203,54 @@ impl AppView {
                                     }
                                 },
                             )];
+                            if !pinned {
+                                let cur_island = this.tabs.iter().find(|t| t.id == id).and_then(|t| t.island);
+                                for isl in this.islands.clone() {
+                                    let isl_id = isl.id;
+                                    let label = if isl.name.is_empty() {
+                                        format!("Остров: {}", ISLAND_COLORS[isl.color as usize % ISLAND_COLORS.len()].0)
+                                    } else {
+                                        format!("Остров: {}", isl.name)
+                                    };
+                                    let mut item = MenuItem::new("layers", label, move |_, cx| {
+                                        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                            app.update(cx, |a, cx| {
+                                                if let Some(idx) = a.tabs.iter().position(|t| t.id == id) {
+                                                    let next = if a.tabs[idx].island == Some(isl_id) { None } else { Some(isl_id) };
+                                                    a.assign_island(idx, next, cx);
+                                                }
+                                            });
+                                        }
+                                    });
+                                    item.checked = Some(cur_island == Some(isl_id));
+                                    item.divider = items.len() == 1;
+                                    items.push(item);
+                                }
+                                let mut new_isl = MenuItem::new("plus", "Новый остров", move |_, cx| {
+                                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                        app.update(cx, |a, cx| {
+                                            if let Some(idx) = a.tabs.iter().position(|t| t.id == id) {
+                                                a.new_island(idx, cx);
+                                            }
+                                        });
+                                    }
+                                });
+                                if this.islands.is_empty() {
+                                    new_isl.divider = true;
+                                }
+                                items.push(new_isl);
+                                if cur_island.is_some() {
+                                    items.push(MenuItem::new("x", "Убрать из острова", move |_, cx| {
+                                        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                            app.update(cx, |a, cx| {
+                                                if let Some(idx) = a.tabs.iter().position(|t| t.id == id) {
+                                                    a.assign_island(idx, None, cx);
+                                                }
+                                            });
+                                        }
+                                    }));
+                                }
+                            }
                             if can_close {
                                 items.push(MenuItem::new("x", t("Close tab"), move |window, cx| {
                                     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
@@ -1924,6 +2265,9 @@ impl AppView {
                             open_menu(ev.position, items, window, cx);
                         }),
                     )
+                    .when_some(island_hex, |d, hex| {
+                        d.child(div().flex_none().w(px(4.)).h(px(20.)).rounded_full().bg(island_color(hex)))
+                    })
                     .child(icon(Self::tab_icon(&route)).size_4().text_color(if active { p.accent } else { p.text2 }))
                     .child(
                         div()
