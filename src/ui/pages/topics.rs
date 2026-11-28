@@ -22,23 +22,11 @@ impl TopicsPage {
     }
 }
 
-/// "12 видео · 9 новых" or "всё просмотрено" — the number that matters on a shelf.
-fn fresh_line(pl: &store::LocalPlaylist) -> String {
-    if pl.count == 0 {
-        return "пусто".to_string();
-    }
-    let fresh = store::playlist_new_count(pl.id);
-    if fresh == 0 {
-        format!("{} видео · всё просмотрено", pl.count)
-    } else {
-        format!("{} видео · {} новых", pl.count, fresh)
-    }
-}
-
 fn shelf(pl: &store::LocalPlaylist, w: Pixels, cx: &mut Context<TopicsPage>) -> AnyElement {
     let p = pal(cx);
     let id = pl.id;
     let name = pl.name.clone();
+    let count = pl.count;
     let items = store::playlist_previews(id, PREVIEWS);
     let slot = (w - px(8.)) / 3.0;
     let cell_h = slot * (9. / 16.);
@@ -75,7 +63,7 @@ fn shelf(pl: &store::LocalPlaylist, w: Pixels, cx: &mut Context<TopicsPage>) -> 
                 .child(icon("layers").size_4().text_color(p.accent))
                 .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(name)),
         )
-        .child(div().text_xs().text_color(p.text2).child(fresh_line(pl)))
+        .child(div().text_xs().text_color(p.text2).child(format!("{count} видео")))
         .into_any_element()
 }
 

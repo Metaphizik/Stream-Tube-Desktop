@@ -3610,7 +3610,6 @@ impl AppView {
                                     toast(cx, tf!("Removed from {0}", pl.name));
                                 } else {
                                     store::playlist_add(pl.id, &v2);
-                                    store::set_last_topic(pl.id);
                                     toast(cx, tf!("Saved to playlist “{0}”", pl.name));
                                 }
                                 cx.notify();
@@ -3639,7 +3638,6 @@ impl AppView {
                                     }
                                     let id = store::playlist_create(name);
                                     store::playlist_add(id, &v);
-                                    store::set_last_topic(id);
                                     toast(cx, tf!("Saved to playlist “{0}”", name));
                                     cx.refresh_windows();
                                 });

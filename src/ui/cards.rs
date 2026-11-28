@@ -422,18 +422,6 @@ fn prefetch_hover(id: &str) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     }
 }
 
-/// Puts a video into the last topic used, or asks which topic when there is none.
-/// One click on the card is all the collecting should cost.
-pub fn quick_topic(v: &VideoItem, window: &mut Window, cx: &mut App) {
-    if let Some(id) = store::last_topic().filter(|id| store::playlist_exists(*id)) {
-        store::playlist_add(id, v);
-        let name = store::playlists().into_iter().find(|p| p.id == id).map(|p| p.name).unwrap_or_default();
-        toast(cx, format!("В тему «{name}»"));
-        return;
-    }
-    crate::ui::app::open_dialog(crate::ui::app::Dialog::SaveToPlaylist(v.clone()), window, cx);
-}
-
 pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App) -> AnyElement {
     if v.is_short {
         return shorts_card(v, width.min(px(240.)), cx);
@@ -465,32 +453,6 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
         })
         .child(hover_backdrop(cx))
         .child(thumbnail(v, thumb, width, h, px(12.), cx))
-        .child(
-            div()
-                .id(SharedString::from(format!("vq-{}", v.id)))
-                .absolute()
-                .top(px(8.))
-                .right(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(30.))
-                .rounded_md()
-                .bg(p.surface2)
-                .opacity(0.92)
-                .invisible()
-                .group_hover("card", |s| s.visible())
-                .cursor_pointer()
-                .hover(move |s| s.opacity(1.0))
-                .child(icon("bookmark-plus").size_4().text_color(p.text))
-                .on_click({
-                    let v = v.clone();
-                    move |_, window, cx| {
-                        cx.stop_propagation();
-                        quick_topic(&v, window, cx);
-                    }
-                }),
-        )
         .child(
             div()
                 .flex()
