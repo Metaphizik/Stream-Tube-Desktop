@@ -707,6 +707,12 @@ impl SettingsPage {
                 switch("tbar", s.always_show_tab_bar, |s, v| s.always_show_tab_bar = v, cx),
                 cx,
             ))
+            .child(row(
+                "Sleep inactive tabs",
+                "Free the page of a tab nobody has looked at for a while. Playback keeps its place and resumes on return",
+                self.choice("tabsleep", &[(0u32, "Never"), (5, "5 min"), (15, "15 min"), (30, "30 min"), (60, "1 hour")], s.tab_sleep_min, |s, v| s.tab_sleep_min = v, cx),
+                cx,
+            ))
             .when(cfg!(windows), |card| card.child(row(
                 "Minimize to tray",
                 "Keep Stream Tube open in the Windows notification area when you minimize or close it",

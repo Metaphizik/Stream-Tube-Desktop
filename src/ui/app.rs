@@ -554,10 +554,16 @@ struct Tab {
     pinned: bool,
     player: Option<Entity<Player>>,
     last_active: std::time::Instant,
+    /// name of the video this tab shows, once it is known
+    title: Option<String>,
 }
 
 impl Tab {
     fn new(id: u64, route: Route, pinned: bool) -> Self {
+        let title = match &route {
+            Route::Watch { id, .. } => store::video_title(id),
+            _ => None,
+        };
         Self {
             id, route, pinned,
             page: None,
@@ -566,12 +572,13 @@ impl Tab {
             playback: None,
             player: None,
             last_active: std::time::Instant::now(),
+            title,
         }
     }
 }
 
 /// At most this many tabs; more would only hold pages nobody looks at.
-const MAX_TABS: usize = 12;
+const MAX_TABS: usize = 40;
 const MAX_BACKGROUND_PLAYERS: usize = 2;
 
 #[cfg(all(test, windows))]
@@ -1640,6 +1647,14 @@ impl AppView {
             }
             _ => None,
         };
+        // remember the video name for the tab label
+        if let Route::Watch { id, .. } = &cur.route {
+            let pl = player(cx).read(cx);
+            if let Some(v) = pl.video.as_ref().filter(|v| &v.id == id && !v.title.is_empty()) {
+                cur.title = Some(v.title.clone());
+                store::remember_video_title(id, &v.title);
+            }
+        }
         // and show the other one
         self.active_tab = index;
         if self.independent_tab_playback {
@@ -1685,7 +1700,32 @@ impl AppView {
         }
         window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
         window.focus(&self.focus, cx);
+        self.hibernate_idle_tabs(cx);
         cx.notify();
+    }
+
+    /// Frees the built page of tabs nobody has looked at for a while. The route,
+    /// the queue and the playback position stay, so coming back rebuilds the
+    /// page and carries on from where playback stopped.
+    fn hibernate_idle_tabs(&mut self, cx: &mut Context<Self>) {
+        let minutes = crate::store::settings_snapshot().tab_sleep_min as u64;
+        if minutes == 0 {
+            return;
+        }
+        let idle = std::time::Duration::from_secs(minutes * 60);
+        let active = self.active_tab;
+        let mut freed = false;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i == active || tab.page.is_none() || tab.last_active.elapsed() < idle {
+                continue;
+            }
+            tab.page = None;
+            freed = true;
+        }
+        if freed {
+            eprintln!("streamtube: slept {} idle tab(s)", self.tabs.iter().filter(|t| t.page.is_none()).count());
+            cx.notify();
+        }
     }
 
     fn activate_tab_player(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1818,7 +1858,11 @@ impl AppView {
             let pinned = self.tabs[i].pinned;
             let route = if active { self.route.clone() } else { self.tabs[i].route.clone() };
             let id = self.tabs[i].id;
-            let label = Self::tab_label(&route, cx);
+            let label = self.tabs[i]
+                .title
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| Self::tab_label(&route, cx));
             strip = strip.child(
                 div()
                     .id(("tab", id))

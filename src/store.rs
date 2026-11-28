@@ -157,6 +157,8 @@ pub struct Settings {
     pub eq_preset: String,
     /// keep the tab bar visible even when only one tab is open
     pub always_show_tab_bar: bool,
+    /// drop the built page of a tab nobody looked at for this many minutes (0 = never)
+    pub tab_sleep_min: u32,
 }
 
 impl Default for Settings {
@@ -237,6 +239,7 @@ impl Default for Settings {
             show_player_title: false,
             eq_preset: "flat".into(),
             always_show_tab_bar: false,
+            tab_sleep_min: 15,
             download_dir: dirs::download_dir()
                 .map(|d| d.join("Stream Tube").to_string_lossy().into_owned())
                 .unwrap_or_default(),
@@ -665,6 +668,35 @@ pub fn kv_get(key: &str) -> Option<String> {
 
 pub fn kv_set(key: &str, v: &str) {
     let _ = save_setting_json(key, &v);
+}
+
+// ───────────────────────── titles of video tabs ─────────────────────────
+
+/// Remembers the name of a video so its tab can show that name instead of a
+/// plain "Video", including after the app is restarted.
+pub fn remember_video_title(id: &str, title: &str) {
+    if id.is_empty() || title.is_empty() {
+        return;
+    }
+    let mut map: std::collections::HashMap<String, String> = kv_get("video_titles")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if map.get(id).is_some_and(|t| t == title) {
+        return;
+    }
+    if map.len() >= 400 {
+        map.clear();
+    }
+    map.insert(id.to_string(), title.to_string());
+    if let Ok(json) = serde_json::to_string(&map) {
+        kv_set("video_titles", &json);
+    }
+}
+
+pub fn video_title(id: &str) -> Option<String> {
+    let map: std::collections::HashMap<String, String> = kv_get("video_titles")
+        .and_then(|s| serde_json::from_str(&s).ok())?;
+    map.get(id).cloned()
 }
 
 // ───────────────────────── subscriptions & profiles ─────────────────────────
