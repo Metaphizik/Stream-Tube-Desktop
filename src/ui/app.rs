@@ -2028,9 +2028,23 @@ impl AppView {
             },
         )];
         let mut rename = MenuItem::new("pencil", "Переименовать…", move |window, cx| {
-            if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-                app.update(cx, |a, cx| a.rename_island(id, window, cx));
-            }
+            // opening the prompt from a menu must wait for the current update to end
+            window.defer(cx, move |window, cx| prompt_text("Название острова", "до 5 символов", window, cx, move |name, window, cx| {
+                let name: String = name.trim().chars().take(12).collect();
+                // the dialog callback runs inside an update of AppView, so the
+                // change has to wait for it to finish
+                window.defer(cx, move |_, cx| {
+                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                        app.update(cx, |a, cx| {
+                            if let Some(isl) = a.islands.iter_mut().find(|i| i.id == id) {
+                                isl.name = name.clone();
+                            }
+                            a.save_islands();
+                            cx.notify();
+                        });
+                    }
+                });
+            }));
         });
         rename.divider = true;
         items.push(rename);
@@ -2060,21 +2074,6 @@ impl AppView {
         remove.divider = true;
         items.push(remove);
         open_menu(position, items, window, cx);
-    }
-
-    fn rename_island(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
-        prompt_text("Название острова", "до 5 символов", window, cx, move |name, _, cx| {
-            let name: String = name.trim().chars().take(12).collect();
-            if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-                app.update(cx, |a, cx| {
-                    if let Some(isl) = a.islands.iter_mut().find(|i| i.id == id) {
-                        isl.name = name;
-                    }
-                    a.save_islands();
-                    cx.notify();
-                });
-            }
-        });
     }
 
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2121,10 +2120,10 @@ impl AppView {
                 }
                 continue;
             }
-            let n_members = members.len();
             for (n, i) in members.into_iter().enumerate() {
-                // an island of one tab needs no square of its own
-                entries.push(Entry::Tab(i, Some(isl.id), n == 0 && n_members > 1));
+                // the square is always there, otherwise an island of one tab
+                // has no place to right-click for its menu
+                entries.push(Entry::Tab(i, Some(isl.id), n == 0));
             }
         }
         for (i, tab) in self.tabs.iter().enumerate() {
