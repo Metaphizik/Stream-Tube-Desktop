@@ -1238,6 +1238,35 @@ pub fn playlist_delete(id: i64) {
     bump_generation();
 }
 
+/// The topic the last video was put into, so one click can repeat it.
+pub fn last_topic() -> Option<i64> {
+    kv_get("last_topic").and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+pub fn set_last_topic(id: i64) {
+    kv_set("last_topic", &id.to_string());
+}
+
+pub fn playlist_exists(id: i64) -> bool {
+    db().lock()
+        .query_row("SELECT 1 FROM playlists WHERE id=?1", [id], |_| Ok(()))
+        .is_ok()
+}
+
+/// How many videos of a topic have never been opened — the number worth showing
+/// on a shelf, since that is what is left to watch.
+pub fn playlist_new_count(id: i64) -> usize {
+    db().lock()
+        .query_row(
+            "SELECT COUNT(*) FROM playlist_items i
+             WHERE i.playlist_id=?1 AND NOT EXISTS (SELECT 1 FROM history h WHERE h.video_id=i.video_id)",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0)
+}
+
 /// The newest videos of a topic, for its shelf card.
 pub fn playlist_previews(id: i64, n: usize) -> Vec<VideoItem> {
     let conn = db().lock();
