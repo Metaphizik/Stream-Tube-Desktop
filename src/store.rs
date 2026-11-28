@@ -1238,19 +1238,6 @@ pub fn playlist_delete(id: i64) {
     bump_generation();
 }
 
-/// The newest videos of a topic, for its shelf card.
-pub fn playlist_previews(id: i64, n: usize) -> Vec<VideoItem> {
-    let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT json FROM playlist_items WHERE playlist_id=?1 ORDER BY added_at DESC LIMIT ?2")
-        .unwrap();
-    st.query_map(params![id, n as i64], |r| r.get::<_, String>(0))
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter_map(|j| serde_json::from_str(&j).ok())
-        .collect()
-}
-
 pub fn playlist_items(id: i64) -> Vec<VideoItem> {
     let conn = db().lock();
     let mut st = conn

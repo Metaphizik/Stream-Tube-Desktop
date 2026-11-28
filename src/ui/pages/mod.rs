@@ -6,6 +6,5 @@ pub mod playlist;
 pub mod search;
 pub mod settings;
 pub mod shorts;
-pub mod topics;
 pub mod subscriptions;
 pub mod watch;

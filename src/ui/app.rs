@@ -21,8 +21,6 @@ pub enum Route {
     History,
     Library,
     LocalPlaylist(i64),
-    /// shelves of local lists, all visible at once
-    Topics,
     Playlist(String),
     Search(String),
     Channel(String),
@@ -42,7 +40,6 @@ impl Route {
             Route::History => t("History").into(),
             Route::Library => t("Playlists").into(),
             Route::LocalPlaylist(_) | Route::Playlist(_) => t("Playlist").into(),
-            Route::Topics => "Темы".into(),
             Route::Search(q) => q.clone(),
             Route::Channel(_) => t("Channel").into(),
             Route::Watch { .. } => t("Watch").into(),
@@ -1812,7 +1809,6 @@ impl AppView {
             Route::Subscriptions | Route::Channels => "tv",
             Route::History => "history",
             Route::Library | Route::LocalPlaylist(_) | Route::Playlist(_) => "list-video",
-            Route::Topics => "layers",
             Route::Search(_) => "search",
             Route::Channel(_) => "circle-user",
             Route::Watch { .. } => "play",
@@ -3053,7 +3049,6 @@ impl AppView {
                 ),
             )
             .child(entry("s-hist", "history", "History", Route::History, route == Route::History, cx))
-            .child(entry("s-topics", "layers", "Темы", Route::Topics, route == Route::Topics, cx))
             .child(entry("s-pl", "list-video", "Playlists", Route::Library, route == Route::Library, cx));
         let SidebarData { playlists, subs, .. } = self.sidebar_data();
         let account = self.yt_playlist_session.is_some();
@@ -3571,7 +3566,6 @@ impl AppView {
             Dialog::WebSignIn => self.render_web_sign_in(cx),
             Dialog::SaveToPlaylist(v) => {
                 let v = v.clone();
-                let v_topic = v.clone();
                 let pls = store::playlists();
                 div()
                     .flex()
@@ -3615,34 +3609,6 @@ impl AppView {
                                 cx.notify();
                             }))
                     }))
-                    .child(
-                        div()
-                            .id("dlg-new-topic")
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .py_2()
-                            .px_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.hover))
-                            .child(icon("plus").text_color(p.text))
-                            .child(div().flex_1().text_sm().text_color(p.text).child("Новая тема…"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let v = v_topic.clone();
-                                this.dialog = None;
-                                prompt_text("Новая тема", "Название темы", window, cx, move |name, _, cx| {
-                                    let name = name.trim();
-                                    if name.is_empty() {
-                                        return;
-                                    }
-                                    let id = store::playlist_create(name);
-                                    store::playlist_add(id, &v);
-                                    toast(cx, tf!("Saved to playlist “{0}”", name));
-                                    cx.refresh_windows();
-                                });
-                            })),
-                    )
                     .when(crate::api::auth::signed_in(), |d| {
                         let favorite = self.yt_playlists.as_deref().and_then(account_favorites);
                         let rows: Vec<AnyElement> = match &self.yt_playlists {
@@ -4194,7 +4160,6 @@ fn build_page(route: &Route, window: &mut Window, cx: &mut App) -> AnyView {
         Route::History => cx.new(|cx| library::HistoryPage::new(window, cx)).into(),
         Route::Library => cx.new(|cx| library::LibraryPage::new(window, cx)).into(),
         Route::LocalPlaylist(id) => cx.new(|cx| playlist::PlaylistPage::local(*id, window, cx)).into(),
-        Route::Topics => cx.new(|cx| topics::TopicsPage::new(window, cx)).into(),
         Route::Playlist(id) => cx.new(|cx| playlist::PlaylistPage::remote(id.clone(), window, cx)).into(),
         Route::Search(q) => cx.new(|cx| search::SearchPage::new(q.clone(), window, cx)).into(),
         Route::Channel(id) => cx.new(|cx| channel::ChannelPage::new(id.clone(), window, cx)).into(),
