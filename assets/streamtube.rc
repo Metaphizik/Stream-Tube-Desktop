@@ -7,3 +7,5 @@
 105 ICON "accent/00bfa5.ico"
 106 ICON "accent/2ba640.ico"
 107 ICON "accent/ffa000.ico"
+// серая иконка dev-сборки
+201 ICON "streamtube-dev.ico"

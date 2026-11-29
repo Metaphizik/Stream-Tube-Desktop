@@ -1630,7 +1630,7 @@ impl AppView {
             self.history.remove(0);
         }
         self.forward.clear();
-        window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
+        window.set_window_title(&store::window_title(&self.route.title()));
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1773,7 +1773,7 @@ impl AppView {
         if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
             exit_fullscreen(window, cx);
         }
-        window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
+        window.set_window_title(&store::window_title(&self.route.title()));
         window.focus(&self.focus, cx);
         self.hibernate_idle_tabs(cx);
         cx.notify();
@@ -2381,7 +2381,7 @@ impl AppView {
                     self.page = build_page(&self.route.clone(), window, cx);
                 }
             }
-            window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
+            window.set_window_title(&store::window_title(&self.route.title()));
             cx.notify();
         }
     }
@@ -2395,7 +2395,7 @@ impl AppView {
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
                 toggle_fullscreen(window, cx);
             }
-            window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
+            window.set_window_title(&store::window_title(&self.route.title()));
             cx.notify();
         }
     }

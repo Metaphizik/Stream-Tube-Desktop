@@ -104,6 +104,10 @@ pub fn apply(cx: &mut App) {
 
 #[cfg(windows)]
 fn resource_id(accent: u32) -> u16 {
+    // the dev copy has its own grey icon with "DEV", so two windows are told apart
+    if crate::store::is_dev() {
+        return 201;
+    }
     ACCENTS.iter().position(|a| *a == accent).map(|i| 101 + i as u16).unwrap_or(1)
 }
 

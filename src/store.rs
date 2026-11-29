@@ -432,6 +432,21 @@ fn make_private(dir: &std::path::Path) {
 #[cfg(not(unix))]
 fn make_private(_dir: &std::path::Path) {}
 
+/// True when the app runs on its own profile (STREAMTUBE_DATA_DIR): the dev copy.
+pub fn is_dev() -> bool {
+    std::env::var_os("STREAMTUBE_DATA_DIR").map(|d| !d.is_empty()).unwrap_or(false)
+}
+
+/// "Главная - Stream Tube" plus a mark for the dev copy, so two windows are
+/// never confused in the taskbar.
+pub fn window_title(route: &str) -> String {
+    if is_dev() {
+        format!("{route} - Stream Tube · dev")
+    } else {
+        format!("{route} - Stream Tube")
+    }
+}
+
 pub fn data_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {

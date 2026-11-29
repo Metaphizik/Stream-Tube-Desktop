@@ -15,3 +15,8 @@ Thumbs.db
 
 # built in CI from the Khronos Vulkan-Loader sources
 /third_party/vulkan/
+
+# локальная dev-сборка: бинарники не в репозиторий
+dev/*.exe
+dev/*.dll
+dev/vulkan/

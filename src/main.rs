@@ -137,7 +137,7 @@ fn main() {
                 app_id: Some("streamtube".into()),
                 window_bounds: Some(saved_window_bounds(cx)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Stream Tube".into()),
+                    title: Some(if store::is_dev() { "Stream Tube · dev".into() } else { "Stream Tube".into() }),
                     appears_transparent: true,
                     ..Default::default()
                 }),

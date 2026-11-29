@@ -4,6 +4,7 @@ fn main() {
     {
         println!("cargo:rerun-if-changed=assets/streamtube.rc");
         println!("cargo:rerun-if-changed=assets/streamtube.ico");
+        println!("cargo:rerun-if-changed=assets/streamtube-dev.ico");
         println!("cargo:rerun-if-changed=assets/accent");
         let _ = embed_resource::compile("assets/streamtube.rc", embed_resource::NONE);
     }
