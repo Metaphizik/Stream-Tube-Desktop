@@ -1651,6 +1651,17 @@ pub fn explore(channel_id: &str) -> Result<Page> {
     Ok(collect_items(&r))
 }
 
+/// Parameters of a channel's "Videos" tab: that page is built from plain video
+/// cards, without the promotional shelves of the channel's start page.
+const VIDEOS_TAB: &str = "EgZ2aWRlb3PyBgQKAjoA";
+
+/// The "Videos" tab of a channel: a batch of ordinary videos, used to top up the
+/// anonymous feed.
+pub fn explore_videos(channel_id: &str) -> Result<Page> {
+    let r = browse(channel_id, Some(VIDEOS_TAB))?;
+    Ok(collect_items(&r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

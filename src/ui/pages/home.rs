@@ -26,7 +26,21 @@ const SHOWN_MAX: usize = 4000;
 const KEEP_EVERY: usize = 6;
 /// How many extra pages to ask for in a row when YouTube answers with videos
 /// that are already on screen.
-const RETRY_LIMIT: u8 = 8;
+const RETRY_LIMIT: u8 = 3;
+
+/// Queries the feed borrows from once the category pages have been used up.
+const MORE_QUERIES: &[&str] = &[
+    "музыка",
+    "игры",
+    "новости",
+    "asmr",
+    "обзор техники",
+    "документальное кино",
+    "наука",
+    "спорт",
+    "авто",
+    "кино",
+];
 
 /// One loaded page of the feed: what to show, where the single stream continues,
 /// and the tails of the separate lists the anonymous feed is stitched from.
@@ -34,6 +48,8 @@ struct FeedPage {
     items: Vec<Item>,
     cont: Option<String>,
     tails: Vec<String>,
+    /// how many further sources were used to top the feed up
+    sources: usize,
 }
 
 fn id_of(i: &Item) -> Option<String> {
@@ -239,6 +255,8 @@ pub struct HomePage {
     continuation: Option<String>,
     /// tails of the separate lists the anonymous feed is stitched from
     tails: Vec<String>,
+    /// how many extra sources the "load more" button has already drawn from
+    more_sources: usize,
     loading_more: bool,
     /// how many extra pages a refresh has pulled in to fill the screen
     top_ups: u8,
@@ -332,6 +350,7 @@ impl HomePage {
             items: Load::Loading,
             continuation: None,
             tails: Vec::new(),
+            more_sources: 0,
             loading_more: false,
             top_ups: 0,
             scroll: ListState::new(0, ListAlignment::Top, px(0.)),
@@ -352,6 +371,7 @@ impl HomePage {
         self.items = Load::Loading;
         self.continuation = None;
         self.tails.clear();
+        self.more_sources = 0;
         self.loading_more = false;
         self.top_ups = 0;
         self.scroll.reset(0);
@@ -378,8 +398,7 @@ impl HomePage {
                                 return Ok(FeedPage {
                                     items: freshen(p.items),
                                     cont: p.continuation.map(|c| format!("{WEB}{c}")),
-                                    tails: Vec::new(),
-                                })
+                                    tails: Vec::new(), sources: 0 })
                             }
                             _ => std::thread::sleep(std::time::Duration::from_millis(400)),
                         }
@@ -399,8 +418,7 @@ impl HomePage {
                             return Ok(FeedPage {
                                 items: freshen(p.items),
                                 cont: p.continuation.map(|c| format!("{ACCOUNT}{c}")),
-                                tails: Vec::new(),
-                            });
+                                tails: Vec::new(), sources: 0 });
                         }
                     }
                 }
@@ -421,11 +439,11 @@ impl HomePage {
                             }
                             picks = out;
                         }
-                        return Ok(FeedPage { items: freshen(picks), cont: None, tails: Vec::new() });
+                        return Ok(FeedPage { items: freshen(picks), cont: None, tails: Vec::new(), sources: 0 });
                     }
                 }
                 if chip == RECENT {
-                    return Ok(FeedPage { items: recently_uploaded()?, cont: None, tails: Vec::new() });
+                    return Ok(FeedPage { items: recently_uploaded()?, cont: None, tails: Vec::new(), sources: 0 });
                 }
                 if chip == 0 {
                     let subs = store::subscriptions();
@@ -438,7 +456,7 @@ impl HomePage {
                         // only the subscriptions: popular videos from unrelated channels mixed
                         // in here read as random videos in the feed
                         let items: Vec<Item> = feed.into_iter().take(80).map(Item::Video).collect();
-                        return Ok(FeedPage { items: freshen(items), cont: None, tails: Vec::new() });
+                        return Ok(FeedPage { items: freshen(items), cont: None, tails: Vec::new(), sources: 0 });
                     }
                     // no subscriptions: popular from several categories, interleaved
                     let lists: Vec<(Vec<Item>, Option<String>)> = std::thread::scope(|s| {
@@ -470,7 +488,7 @@ impl HomePage {
                             break;
                         }
                     }
-                    Ok(FeedPage { items: freshen(out), cont: None, tails })
+                    Ok(FeedPage { items: freshen(out), cont: None, tails, sources: 0 })
                 } else {
                     if chip == MUSIC_CHIP && crate::api::auth::signed_in() {
                         // the account's own music picks, each opening as a mix
@@ -479,13 +497,12 @@ impl HomePage {
                                 return Ok(FeedPage {
                                     items: p.items,
                                     cont: p.continuation.map(|c| format!("{MUSIC}{c}")),
-                                    tails: Vec::new(),
-                                });
+                                    tails: Vec::new(), sources: 0 });
                             }
                         }
                     }
                     let p = innertube::explore(EXPLORE[chip - 1].1)?;
-                    Ok(FeedPage { items: p.items, cont: p.continuation, tails: Vec::new() })
+                    Ok(FeedPage { items: p.items, cont: p.continuation, tails: Vec::new(), sources: 0 })
                 }
             })
             .await;
@@ -523,7 +540,9 @@ impl HomePage {
     fn load_more(&mut self, cx: &mut Context<Self>) {
         let tok = self.continuation.clone();
         let tails = self.tails.clone();
-        if tok.is_none() && tails.is_empty() && self.chip != 0 {
+        let done = self.more_sources;
+        let sources_left = self.chip == 0 && self.more_sources < EXPLORE.len() + MORE_QUERIES.len();
+        if tok.is_none() && tails.is_empty() && !sources_left {
             self.loading_more = false;
             return;
         }
@@ -535,61 +554,71 @@ impl HomePage {
                         return crate::api::web::browse_continue(t).map(|p| FeedPage {
                             items: p.items,
                             cont: p.continuation.map(|c| format!("{WEB}{c}")),
-                            tails: Vec::new(),
-                        });
+                            tails: Vec::new(), sources: 0 });
                     }
                     if let Some(t) = tok.strip_prefix(MUSIC) {
                         return crate::api::auth::music_continue(t).map(|p| FeedPage {
                             items: p.items,
                             cont: p.continuation.map(|c| format!("{MUSIC}{c}")),
-                            tails: Vec::new(),
-                        });
+                            tails: Vec::new(), sources: 0 });
                     }
                     if let Some(t) = tok.strip_prefix(ACCOUNT) {
                         return crate::api::auth::browse_continue(t).map(|p| FeedPage {
                             items: p.items,
                             cont: p.continuation.map(|c| format!("{ACCOUNT}{c}")),
-                            tails: Vec::new(),
-                        });
+                            tails: Vec::new(), sources: 0 });
                     }
                     return innertube::browse_continue(&tok).map(|p| FeedPage {
                         items: p.items,
                         cont: p.continuation,
-                        tails: Vec::new(),
-                    });
+                        tails: Vec::new(), sources: 0 });
                 }
                 if tails.is_empty() {
-                    // a feed put together on this machine (recommendations or
-                    // subscriptions) has no tail of its own: take the popular
-                    // lists, one page from each, and keep their tails
+                    // YouTube no longer hands out continuation tokens for these
+                    // pages, so the feed is topped up from a queue of sources:
+                    // every category's "Videos" tab, then a set of broad queries.
+                    // Each press takes the next unused sources, so the same videos
+                    // never come back.
+                    let total = EXPLORE.len() + MORE_QUERIES.len();
+                    let mut index = done;
                     let mut items = Vec::new();
-                    let mut next = Vec::new();
-                    for (_, id) in EXPLORE.iter().take(4) {
-                        if let Ok(p) = innertube::explore(id) {
+                    let mut next: Vec<String> = Vec::new();
+                    while index < total && items.len() < 60 {
+                        let page = if index < EXPLORE.len() {
+                            innertube::explore_videos(EXPLORE[index].1)
+                        } else {
+                            innertube::search(MORE_QUERIES[index - EXPLORE.len()], &Default::default())
+                        };
+                        index += 1;
+                        if let Ok(p) = page {
+                            // search pages can be continued, so keep their token
                             if let Some(c) = p.continuation {
-                                next.push(c);
+                                next.push(format!("s:{c}"));
                             }
-                            // the feed is videos; the playlists of an explore page would
-                            // repeat on every page and look like spam
                             items.extend(p.items.into_iter().filter(|i| matches!(i, Item::Video(_))));
                         }
                     }
-                    return Ok(FeedPage { items, cont: None, tails: next });
+                    return Ok(FeedPage { items, cont: None, tails: next, sources: index });
                 }
                 // the stitched feed: one more page from every category it was built from
                 let mut items = Vec::new();
-                let mut next = Vec::new();
+                let mut next: Vec<String> = Vec::new();
                 for t in tails {
-                    if let Ok(p) = innertube::browse_continue(&t) {
+                    let page = if let Some(q) = t.strip_prefix("s:") {
+                        innertube::search_continue(q)
+                    } else {
+                        innertube::browse_continue(&t)
+                    };
+                    if let Ok(p) = page {
                         if let Some(c) = p.continuation {
-                            next.push(c);
+                            next.push(if t.starts_with("s:") { format!("s:{c}") } else { c });
                         }
                         // videos only: a page of playlists repeated over and over reads
                         // as spam in the feed
                         items.extend(p.items.into_iter().filter(|i| matches!(i, Item::Video(_))));
                     }
                 }
-                Ok(FeedPage { items, cont: None, tails: next })
+                Ok(FeedPage { items, cont: None, tails: next, sources: 0 })
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -606,6 +635,9 @@ impl HomePage {
                     }
                     this.continuation = page.cont;
                     this.tails = page.tails;
+                    if page.sources > 0 {
+                        this.more_sources = page.sources;
+                    }
                     // YouTube often answers with videos that are already on screen;
                     // ask again instead of stopping in the middle of the feed
                     let short = this.items.ready().map(|i| i.len() < 18).unwrap_or(false);
@@ -727,7 +759,9 @@ impl Render for HomePage {
                     let changed = self.sync_rows(rows, card_width, rem, window, cx);
                     if !changed
                         && !self.loading_more
-                        && (self.continuation.is_some() || !self.tails.is_empty() || self.chip == 0)
+                        && (self.continuation.is_some()
+                            || !self.tails.is_empty()
+                            || (self.chip == 0 && self.more_sources < EXPLORE.len() + MORE_QUERIES.len()))
                         && near_bottom(&self.scroll, 900.0)
                     {
                         self.loading_more = true;
@@ -748,7 +782,11 @@ impl Render for HomePage {
             .child(div().flex_1().min_h_0().child(scroll_viewport(
                 "home-scroll", &self.scroll, body, window, cx,
             )))
-            .when(self.continuation.is_some() || !self.tails.is_empty() || self.chip == 0, |d| {
+            .when(
+                self.continuation.is_some()
+                    || !self.tails.is_empty()
+                    || (self.chip == 0 && self.more_sources < EXPLORE.len() + MORE_QUERIES.len()),
+                |d| {
                 d.child(
                     div().flex().justify_center().items_center().py_2().child(
                         chip("load-more", t("Load more"), false, cx).on_click(cx.listener(
@@ -767,3 +805,5 @@ impl Render for HomePage {
             })
     }
 }
+
+
