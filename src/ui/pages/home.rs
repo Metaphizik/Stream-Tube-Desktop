@@ -16,23 +16,87 @@ const MUSIC_CHIP: usize = 1;
 /// Marks continuations of the home feed loaded with the browser sign-in.
 const WEB: &str = "web:";
 
-/// Videos at the top of the last home load. A refresh moves them down so it
-/// actually shows something new (YouTube returns much the same first page).
-static LAST_TOP: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+/// Videos already shown in the feed, remembered across restarts, so a refresh
+/// brings what has not been seen instead of the same page again.
+const SHOWN_KEY: &str = "feed_shown";
+/// How many shown ids to keep; older ones fall off.
+const SHOWN_MAX: usize = 4000;
+/// Share of the feed kept for videos from subscribed channels, as a fraction
+/// of the new part: about one in six, roughly 15 percent.
+const SUBSCRIBED_PER_NEW: usize = 6;
 
+fn id_of(i: &Item) -> Option<String> {
+    if let Item::Video(v) = i {
+        Some(v.id.clone())
+    } else {
+        None
+    }
+}
+
+fn shown_set() -> std::collections::HashSet<String> {
+    store::kv_get(SHOWN_KEY)
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+/// Records what the feed is about to show, newest last, dropping the oldest.
+fn remember_shown(items: &[Item]) {
+    let mut list: Vec<String> = store::kv_get(SHOWN_KEY)
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default();
+    for i in items {
+        if let Some(id) = id_of(i) {
+            list.push(id);
+        }
+    }
+    if list.len() > SHOWN_MAX {
+        list.drain(0..list.len() - SHOWN_MAX);
+    }
+    store::kv_set(SHOWN_KEY, &serde_json::to_string(&list).unwrap_or_default());
+}
+
+/// Only what has not been shown yet. Used for the extra pages a refresh pulls in.
+fn novel(items: Vec<Item>) -> Vec<Item> {
+    let shown = shown_set();
+    let out: Vec<Item> = items
+        .into_iter()
+        .filter(|i| id_of(i).map(|id| !shown.contains(&id)).unwrap_or(true))
+        .collect();
+    remember_shown(&out);
+    out
+}
+
+/// A refresh should show what has not been seen. YouTube hands back much the same
+/// first page, so the seen part is dropped — except a small share from subscribed
+/// channels, which is the one thing worth repeating.
 fn freshen(items: Vec<Item>) -> Vec<Item> {
     use rand::seq::SliceRandom;
-    let last: std::collections::HashSet<String> = LAST_TOP.lock().iter().cloned().collect();
-    let id = |i: &Item| if let Item::Video(v) = i { Some(v.id.clone()) } else { None };
-    let (mut fresh, mut seen): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|i| id(i).map(|x| !last.contains(&x)).unwrap_or(true));
     let mut rng = rand::rng();
+    let shown = shown_set();
+    let subs: std::collections::HashSet<String> = store::subscriptions().into_iter().map(|s| s.channel_id).collect();
+    let (mut fresh, mut known): (Vec<Item>, Vec<Item>) =
+        items.into_iter().partition(|i| id_of(i).map(|x| !shown.contains(&x)).unwrap_or(true));
+    // from the already-seen part keep only subscribed channels, and only a little
+    known.retain(|i| match i {
+        Item::Video(v) => v.channel_id.as_ref().map(|c| subs.contains(c)).unwrap_or(false),
+        _ => false,
+    });
+    let keep = (fresh.len() / SUBSCRIBED_PER_NEW).clamp(1, 4).min(known.len());
+    known.shuffle(&mut rng);
+    known.truncate(keep);
     // keep the feed's rough order but mix it within small windows
     for chunk in fresh.chunks_mut(8) {
         chunk.shuffle(&mut rng);
     }
-    seen.shuffle(&mut rng);
-    fresh.append(&mut seen);
-    *LAST_TOP.lock() = fresh.iter().take(24).filter_map(id).collect();
+    let mut fresh = fresh;
+    // one subscribed video every seven slots, the rest is new
+    for (n, item) in known.into_iter().enumerate() {
+        let at = ((n + 1) * SUBSCRIBED_PER_NEW).min(fresh.len());
+        fresh.insert(at, item);
+    }
+    remember_shown(&fresh);
     fresh
 }
 
@@ -149,6 +213,8 @@ pub struct HomePage {
     items: Load<Arc<Vec<Item>>>,
     continuation: Option<String>,
     loading_more: bool,
+    /// how many extra pages a refresh has pulled in to fill the screen
+    top_ups: u8,
     scroll: ListState,
     rows: Arc<Vec<FeedRow>>,
     row_size: (Pixels, Pixels),
@@ -239,6 +305,7 @@ impl HomePage {
             items: Load::Loading,
             continuation: None,
             loading_more: false,
+            top_ups: 0,
             scroll: ListState::new(0, ListAlignment::Top, px(0.)),
             rows: Arc::default(),
             row_size: (px(0.), px(0.)),
@@ -257,6 +324,7 @@ impl HomePage {
         self.items = Load::Loading;
         self.continuation = None;
         self.loading_more = false;
+        self.top_ups = 0;
         self.scroll.reset(0);
         self.rows = Arc::default();
         self.serial += 1;
@@ -441,10 +509,19 @@ impl HomePage {
                 }
                 this.loading_more = false;
                 if let Ok(p) = res {
+                    // the extra pages are filtered the same way: only new videos
+                    let extra = novel(p.items);
                     if let Some(items) = this.items.ready_mut() {
-                        Arc::make_mut(items).extend(p.items);
+                        Arc::make_mut(items).extend(extra);
                     }
                     this.continuation = p.continuation;
+                    // a refresh should still fill the screen: keep asking until
+                    // there is something to look at
+                    let short = this.items.ready().map(|i| i.len() < 18).unwrap_or(false);
+                    if short && this.continuation.is_some() && this.top_ups < 4 {
+                        this.top_ups += 1;
+                        this.load_more(cx);
+                    }
                 } else {
                     this.continuation = None;
                 }

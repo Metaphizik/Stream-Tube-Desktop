@@ -2188,6 +2188,8 @@ impl AppView {
                 .clone()
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| Self::tab_label(&route, cx));
+            // the strip cuts long names; hovering shows the whole one
+            let tab_tip = label.clone();
             strip = strip.child(
                 div()
                     .id(("tab", id))
@@ -2201,6 +2203,7 @@ impl AppView {
                     .w(if pinned { px(160.) } else { px(200.) })
                     .rounded_lg()
                     .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(tab_tip.clone()).max_w(px(520.)).build(window, cx))
                     .when(active, |d| d.bg(p.surface2))
                     .when(!active, |d| d.hover(|d| d.bg(p.hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
