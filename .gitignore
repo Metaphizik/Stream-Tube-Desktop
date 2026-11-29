@@ -20,3 +20,5 @@ Thumbs.db
 dev/*.exe
 dev/*.dll
 dev/vulkan/
+dev/err.txt
+dev/out.txt
