@@ -581,6 +581,17 @@ impl Tab {
     }
 }
 
+/// A tab as it is kept between runs: what to reopen, whether it was pinned and
+/// which island (coloured group) it belonged to.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct SavedTab {
+    route: Route,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    island: Option<u32>,
+}
+
 /// A named, coloured group of tabs kept together in the strip.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Island {
@@ -1022,13 +1033,13 @@ impl AppView {
         cx.set_global(crate::ui::slot::PageClip::default());
         // a YouTube link passed on the command line opens directly
         let arg_route = route_from_link(&std::env::args().nth(1).unwrap_or_default());
+        let from_link = arg_route.is_some();
         let start = arg_route.unwrap_or_else(|| match store::settings_snapshot().start_page.as_str() {
             "subscriptions" => Route::Subscriptions,
             "history" => Route::History,
             _ => Route::Home,
         });
         crate::perf::mark("app shell");
-        let page = build_page(&start, window, cx);
         super::history::refresh_current(cx, false);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(super::history::REFRESH_INTERVAL).await;
@@ -1065,20 +1076,59 @@ impl AppView {
         let pinned_routes: Vec<Route> = store::kv_get("pinned_tabs")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let saved_tabs: Vec<SavedTab> = store::kv_get("open_tabs")
+            .and_then(|s| match serde_json::from_str::<Vec<SavedTab>>(&s) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("streamtube: open_tabs не разобран: {e}");
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let had_saved = !saved_tabs.is_empty();
+        let saved_active: usize = store::kv_get("active_tab").and_then(|s| s.parse().ok()).unwrap_or(0);
         let mut tabs: Vec<Tab> = Vec::new();
         let independent_tab_playback = store::settings_snapshot().independent_tab_playback;
         let mut next_tab_id = 1u64;
-        for r in pinned_routes.into_iter().take(MAX_TABS.saturating_sub(1)) {
-            tabs.push(Tab::new(next_tab_id, r, true));
+        let mut active_tab;
+        if saved_tabs.is_empty() {
+            for r in pinned_routes.into_iter().take(MAX_TABS.saturating_sub(1)) {
+                tabs.push(Tab::new(next_tab_id, r, true));
+                next_tab_id += 1;
+            }
+            active_tab = tabs.len();
+            let mut first = Tab::new(next_tab_id, start.clone(), false);
+            if independent_tab_playback { first.player = Some(p.clone()); }
+            tabs.push(first);
             next_tab_id += 1;
+        } else {
+            // every tab that was open last time comes back, pinned and grouped alike
+            for saved in saved_tabs.into_iter().take(MAX_TABS) {
+                let mut tab = Tab::new(next_tab_id, saved.route, saved.pinned);
+                tab.island = saved.island;
+                tabs.push(tab);
+                next_tab_id += 1;
+            }
+            active_tab = saved_active.min(tabs.len().saturating_sub(1));
+            // a link handed to a running instance opens beside the restored tabs
+            if !matches!(start, Route::Home) {
+                let mut extra = Tab::new(next_tab_id, start.clone(), false);
+                if independent_tab_playback { extra.player = Some(p.clone()); }
+                tabs.push(extra);
+                next_tab_id += 1;
+                active_tab = tabs.len() - 1;
+            }
         }
-        let active_tab = tabs.len();
-        let mut first = Tab::new(next_tab_id, start.clone(), false);
-        if independent_tab_playback { first.player = Some(p.clone()); }
-        tabs.push(first);
-        next_tab_id += 1;
         let mut islands = Self::load_islands();
-        Self::apply_island_tabs(&islands, &mut tabs);
+        // restored tabs already know their islands; the old route-matching is
+        // only needed for data written before tabs were kept whole
+        if !had_saved {
+            Self::apply_island_tabs(&islands, &mut tabs);
+        }
+        eprintln!("streamtube: восстановлено вкладок {} (было сохранено: {})", tabs.len(), had_saved);
+        // на старте показываем ту страницу, на которой была активная вкладка
+        let start = if had_saved && !from_link { tabs[active_tab].route.clone() } else { start };
+        let page = build_page(&start, window, cx);
         // islands whose tabs did not come back have nothing to show
         islands.retain(|i| tabs.iter().any(|t| t.island == Some(i.id)));
         let next_island_id = islands.iter().map(|i| i.id).max().unwrap_or(0) + 1;
@@ -1632,6 +1682,7 @@ impl AppView {
         self.forward.clear();
         window.set_window_title(&store::window_title(&self.route.title()));
         window.focus(&self.focus, cx);
+        self.save_open_tabs();
         cx.notify();
     }
 
@@ -1689,6 +1740,7 @@ impl AppView {
             self.switch_tab(at, window, cx);
         } else {
             toast(cx, t("Opened in a new tab"));
+            self.save_open_tabs();
             cx.notify();
         }
     }
@@ -1776,6 +1828,7 @@ impl AppView {
         window.set_window_title(&store::window_title(&self.route.title()));
         window.focus(&self.focus, cx);
         self.hibernate_idle_tabs(cx);
+        self.save_open_tabs();
         cx.notify();
     }
 
@@ -1867,6 +1920,7 @@ impl AppView {
         if index < self.active_tab {
             self.active_tab -= 1;
         }
+        self.save_open_tabs();
         cx.notify();
     }
 
@@ -1938,6 +1992,7 @@ impl AppView {
             }
         }
         store::kv_set("island_tabs", &serde_json::to_string(&map).unwrap_or_default());
+        self.save_open_tabs();
     }
 
     fn assign_island(&mut self, index: usize, island: Option<u32>, cx: &mut Context<Self>) {
@@ -2000,10 +2055,23 @@ impl AppView {
         store::kv_set("pinned_tabs", &serde_json::to_string(&pinned).unwrap_or_default());
     }
 
+    /// Remembers every open tab, so the whole strip comes back after a restart
+    /// (not just the pinned ones, and with the islands they were grouped into).
+    fn save_open_tabs(&self) {
+        let mut out: Vec<SavedTab> = Vec::with_capacity(self.tabs.len());
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let route = if i == self.active_tab { self.route.clone() } else { tab.route.clone() };
+            out.push(SavedTab { route, pinned: tab.pinned, island: tab.island });
+        }
+        store::kv_set("open_tabs", &serde_json::to_string(&out).unwrap_or_default());
+        store::kv_set("active_tab", &self.active_tab.to_string());
+    }
+
     fn toggle_pin_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.pinned = !tab.pinned;
             self.save_pinned_tabs();
+            self.save_open_tabs();
             cx.notify();
         }
     }

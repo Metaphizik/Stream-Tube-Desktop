@@ -24,6 +24,17 @@ const SHOWN_MAX: usize = 4000;
 /// How often a kept (already seen) video is inserted between the new ones when
 /// the setting says "everything new": not too pushy, one in six.
 const KEEP_EVERY: usize = 6;
+/// How many extra pages to ask for in a row when YouTube answers with videos
+/// that are already on screen.
+const RETRY_LIMIT: u8 = 8;
+
+/// One loaded page of the feed: what to show, where the single stream continues,
+/// and the tails of the separate lists the anonymous feed is stitched from.
+struct FeedPage {
+    items: Vec<Item>,
+    cont: Option<String>,
+    tails: Vec<String>,
+}
 
 fn id_of(i: &Item) -> Option<String> {
     if let Item::Video(v) = i {
@@ -225,6 +236,8 @@ pub struct HomePage {
     chip: usize,
     items: Load<Arc<Vec<Item>>>,
     continuation: Option<String>,
+    /// tails of the separate lists the anonymous feed is stitched from
+    tails: Vec<String>,
     loading_more: bool,
     /// how many extra pages a refresh has pulled in to fill the screen
     top_ups: u8,
@@ -317,6 +330,7 @@ impl HomePage {
             chip,
             items: Load::Loading,
             continuation: None,
+            tails: Vec::new(),
             loading_more: false,
             top_ups: 0,
             scroll: ListState::new(0, ListAlignment::Top, px(0.)),
@@ -336,6 +350,7 @@ impl HomePage {
     fn load(&mut self, cx: &mut Context<Self>) {
         self.items = Load::Loading;
         self.continuation = None;
+        self.tails.clear();
         self.loading_more = false;
         self.top_ups = 0;
         self.scroll.reset(0);
@@ -353,12 +368,18 @@ impl HomePage {
         }
         let shown_at = std::time::Instant::now();
         cx.spawn(async move |this, cx| {
-            let res = blocking(move || -> anyhow::Result<(Vec<Item>, Option<String>)> {
+            let res = blocking(move || -> anyhow::Result<FeedPage> {
                 if chip == 0 && crate::api::web::connected() {
                     // the account's home feed exactly as youtube.com builds it
                     for _ in 0..2 {
                         match crate::api::web::home() {
-                            Ok(p) if !p.items.is_empty() => return Ok((freshen(p.items), p.continuation.map(|c| format!("{WEB}{c}")))),
+                            Ok(p) if !p.items.is_empty() => {
+                                return Ok(FeedPage {
+                                    items: freshen(p.items),
+                                    cont: p.continuation.map(|c| format!("{WEB}{c}")),
+                                    tails: Vec::new(),
+                                })
+                            }
                             _ => std::thread::sleep(std::time::Duration::from_millis(400)),
                         }
                     }
@@ -374,7 +395,11 @@ impl HomePage {
                         if !p.items.is_empty() {
                             // shown as soon as the first page is in; the next page loads
                             // when scrolling, instead of making the start wait for it
-                            return Ok((freshen(p.items), p.continuation.map(|c| format!("{ACCOUNT}{c}"))));
+                            return Ok(FeedPage {
+                                items: freshen(p.items),
+                                cont: p.continuation.map(|c| format!("{ACCOUNT}{c}")),
+                                tails: Vec::new(),
+                            });
                         }
                     }
                 }
@@ -395,11 +420,11 @@ impl HomePage {
                             }
                             picks = out;
                         }
-                        return Ok((freshen(picks), None));
+                        return Ok(FeedPage { items: freshen(picks), cont: None, tails: Vec::new() });
                     }
                 }
                 if chip == RECENT {
-                    return Ok((recently_uploaded()?, None));
+                    return Ok(FeedPage { items: recently_uploaded()?, cont: None, tails: Vec::new() });
                 }
                 if chip == 0 {
                     let subs = store::subscriptions();
@@ -412,19 +437,21 @@ impl HomePage {
                         // only the subscriptions: popular videos from unrelated channels mixed
                         // in here read as random videos in the feed
                         let items: Vec<Item> = feed.into_iter().take(80).map(Item::Video).collect();
-                        return Ok((freshen(items), None));
+                        return Ok(FeedPage { items: freshen(items), cont: None, tails: Vec::new() });
                     }
                     // no subscriptions: popular from several categories, interleaved
-                    let lists: Vec<Vec<Item>> = std::thread::scope(|s| {
+                    let lists: Vec<(Vec<Item>, Option<String>)> = std::thread::scope(|s| {
                         let hs: Vec<_> = EXPLORE
                             .iter()
                             .take(4)
-                            .map(|(_, id)| s.spawn(move || innertube::explore(id).map(|p| p.items).unwrap_or_default()))
+                            .map(|(_, id)| s.spawn(move || innertube::explore(id).map(|p| (p.items, p.continuation)).unwrap_or_default()))
                             .collect();
                         hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
                     });
+                    // each category keeps a tail of its own, so "load more" can go on
+                    let tails: Vec<String> = lists.iter().filter_map(|(_, c)| c.clone()).collect();
                     let mut out = Vec::new();
-                    let mut iters: Vec<_> = lists.into_iter().map(|l| l.into_iter().filter(|i| matches!(i, Item::Video(_)))).collect();
+                    let mut iters: Vec<_> = lists.into_iter().map(|(l, _)| l.into_iter().filter(|i| matches!(i, Item::Video(_)))).collect();
                     let mut seen = std::collections::HashSet::new();
                     loop {
                         let mut any = false;
@@ -442,18 +469,22 @@ impl HomePage {
                             break;
                         }
                     }
-                    Ok((freshen(out), None))
+                    Ok(FeedPage { items: freshen(out), cont: None, tails })
                 } else {
                     if chip == MUSIC_CHIP && crate::api::auth::signed_in() {
                         // the account's own music picks, each opening as a mix
                         if let Ok(p) = crate::api::auth::music() {
                             if !p.items.is_empty() {
-                                return Ok((p.items, p.continuation.map(|c| format!("{MUSIC}{c}"))));
+                                return Ok(FeedPage {
+                                    items: p.items,
+                                    cont: p.continuation.map(|c| format!("{MUSIC}{c}")),
+                                    tails: Vec::new(),
+                                });
                             }
                         }
                     }
                     let p = innertube::explore(EXPLORE[chip - 1].1)?;
-                    Ok((p.items, p.continuation))
+                    Ok(FeedPage { items: p.items, cont: p.continuation, tails: Vec::new() })
                 }
             })
             .await;
@@ -463,9 +494,9 @@ impl HomePage {
                 }
                 crate::perf::mark("home feed fetched");
                 match res {
-                    Ok((items, cont)) => {
-                        if chip == 0 && !items.is_empty() {
-                            save_home(&items);
+                    Ok(page) => {
+                        if chip == 0 && !page.items.is_empty() {
+                            save_home(&page.items);
                         }
                         // the cached feed stays if the user is already scrolling through it,
                         // or has been looking at it for a while: a slow fetch must not swap the
@@ -473,8 +504,9 @@ impl HomePage {
                         let scrolled = this.scroll.scroll_px_offset_for_scrollbar().y < px(-40.);
                         let settled = shown_at.elapsed() > std::time::Duration::from_secs(8);
                         if !(from_cache && (scrolled || settled)) {
-                            this.items = Load::Ready(Arc::new(items));
-                            this.continuation = cont;
+                            this.items = Load::Ready(Arc::new(page.items));
+                            this.continuation = page.cont;
+                            this.tails = page.tails;
                         }
                     }
                     Err(_) if from_cache => {}
@@ -488,32 +520,71 @@ impl HomePage {
     }
 
     fn load_more(&mut self, cx: &mut Context<Self>) {
-        let Some(tok) = self.continuation.clone() else {
+        let tok = self.continuation.clone();
+        let tails = self.tails.clone();
+        if tok.is_none() && tails.is_empty() && self.chip != 0 {
             self.loading_more = false;
             return;
-        };
+        }
         let serial = self.serial;
         cx.spawn(async move |this, cx| {
-            let res = blocking(move || {
-                if let Some(t) = tok.strip_prefix(WEB) {
-                    return crate::api::web::browse_continue(t).map(|mut p| {
-                        p.continuation = p.continuation.map(|c| format!("{WEB}{c}"));
-                        p
+            let res = blocking(move || -> anyhow::Result<FeedPage> {
+                if let Some(tok) = tok {
+                    if let Some(t) = tok.strip_prefix(WEB) {
+                        return crate::api::web::browse_continue(t).map(|p| FeedPage {
+                            items: p.items,
+                            cont: p.continuation.map(|c| format!("{WEB}{c}")),
+                            tails: Vec::new(),
+                        });
+                    }
+                    if let Some(t) = tok.strip_prefix(MUSIC) {
+                        return crate::api::auth::music_continue(t).map(|p| FeedPage {
+                            items: p.items,
+                            cont: p.continuation.map(|c| format!("{MUSIC}{c}")),
+                            tails: Vec::new(),
+                        });
+                    }
+                    if let Some(t) = tok.strip_prefix(ACCOUNT) {
+                        return crate::api::auth::browse_continue(t).map(|p| FeedPage {
+                            items: p.items,
+                            cont: p.continuation.map(|c| format!("{ACCOUNT}{c}")),
+                            tails: Vec::new(),
+                        });
+                    }
+                    return innertube::browse_continue(&tok).map(|p| FeedPage {
+                        items: p.items,
+                        cont: p.continuation,
+                        tails: Vec::new(),
                     });
                 }
-                if let Some(t) = tok.strip_prefix(MUSIC) {
-                    return crate::api::auth::music_continue(t).map(|mut p| {
-                        p.continuation = p.continuation.map(|c| format!("{MUSIC}{c}"));
-                        p
-                    });
+                if tails.is_empty() {
+                    // a feed put together on this machine (recommendations or
+                    // subscriptions) has no tail of its own: take the popular
+                    // lists, one page from each, and keep their tails
+                    let mut items = Vec::new();
+                    let mut next = Vec::new();
+                    for (_, id) in EXPLORE.iter().take(4) {
+                        if let Ok(p) = innertube::explore(id) {
+                            if let Some(c) = p.continuation {
+                                next.push(c);
+                            }
+                            items.extend(p.items);
+                        }
+                    }
+                    return Ok(FeedPage { items, cont: None, tails: next });
                 }
-                match tok.strip_prefix(ACCOUNT) {
-                    Some(t) => crate::api::auth::browse_continue(t).map(|mut p| {
-                        p.continuation = p.continuation.map(|c| format!("{ACCOUNT}{c}"));
-                        p
-                    }),
-                    None => innertube::browse_continue(&tok),
+                // the stitched feed: one more page from every category it was built from
+                let mut items = Vec::new();
+                let mut next = Vec::new();
+                for t in tails {
+                    if let Ok(p) = innertube::browse_continue(&t) {
+                        if let Some(c) = p.continuation {
+                            next.push(c);
+                        }
+                        items.extend(p.items);
+                    }
                 }
+                Ok(FeedPage { items, cont: None, tails: next })
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -521,22 +592,28 @@ impl HomePage {
                     return;
                 }
                 this.loading_more = false;
-                if let Ok(p) = res {
+                if let Ok(page) = res {
                     // the extra pages are filtered the same way: only new videos
-                    let extra = novel(p.items);
+                    let extra = novel(page.items);
+                    let empty = extra.is_empty();
                     if let Some(items) = this.items.ready_mut() {
                         Arc::make_mut(items).extend(extra);
                     }
-                    this.continuation = p.continuation;
-                    // a refresh should still fill the screen: keep asking until
-                    // there is something to look at
+                    this.continuation = page.cont;
+                    this.tails = page.tails;
+                    // YouTube often answers with videos that are already on screen;
+                    // ask again instead of stopping in the middle of the feed
                     let short = this.items.ready().map(|i| i.len() < 18).unwrap_or(false);
-                    if short && this.continuation.is_some() && this.top_ups < 4 {
+                    let more = this.continuation.is_some() || !this.tails.is_empty();
+                    if (empty || short) && more && this.top_ups < RETRY_LIMIT {
                         this.top_ups += 1;
                         this.load_more(cx);
+                    } else if !empty {
+                        this.top_ups = 0;
                     }
                 } else {
                     this.continuation = None;
+                    this.tails.clear();
                 }
                 cx.notify();
             });
@@ -632,7 +709,7 @@ impl Render for HomePage {
             Load::Ready(items) => {
                 let items = items.clone();
                 let mut rows = feed_rows(&items, &s, columns, width, rem, cx);
-                if rows.is_empty() && self.continuation.is_none() {
+                if rows.is_empty() && self.continuation.is_none() && self.tails.is_empty() {
                     message(empty_state("tv", "Nothing here yet", "", cx).into_any_element())
                 } else {
                     if self.loading_more {
@@ -643,7 +720,11 @@ impl Render for HomePage {
                         *gap += rem * 6.0;
                     }
                     let changed = self.sync_rows(rows, card_width, rem, window, cx);
-                    if !changed && !self.loading_more && self.continuation.is_some() && near_bottom(&self.scroll, 900.0) {
+                    if !changed
+                        && !self.loading_more
+                        && (self.continuation.is_some() || !self.tails.is_empty() || self.chip == 0)
+                        && near_bottom(&self.scroll, 900.0)
+                    {
                         self.loading_more = true;
                         cx.defer_in_entity(|page, cx| page.load_more(cx));
                         cx.notify();
@@ -659,6 +740,25 @@ impl Render for HomePage {
             .flex()
             .flex_col()
             .child(chips.overflow_hidden())
-            .child(scroll_viewport("home-scroll", &self.scroll, body, window, cx))
+            .child(div().flex_1().min_h_0().child(scroll_viewport(
+                "home-scroll", &self.scroll, body, window, cx,
+            )))
+            .when(self.continuation.is_some() || !self.tails.is_empty() || self.chip == 0, |d| {
+                d.child(
+                    div().flex().justify_center().items_center().py_2().child(
+                        chip("load-more", t("Load more"), false, cx).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if this.loading_more {
+                                    return;
+                                }
+                                this.loading_more = true;
+                                this.top_ups = 0;
+                                this.load_more(cx);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+                )
+            })
     }
 }
