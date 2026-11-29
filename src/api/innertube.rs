@@ -15,7 +15,13 @@ fn region() -> (String, String) {
 
 fn web_context() -> Value {
     let (hl, gl) = region();
-    json!({ "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": hl, "gl": gl } })
+    let mut client = json!({ "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": hl, "gl": gl });
+    // YouTube answers anonymous calls without a visitor id with 400 "Precondition
+    // check failed", so every context carries one.
+    if let Some(visitor) = super::streams::visitor_data() {
+        client["visitorData"] = json!(visitor);
+    }
+    json!({ "client": client })
 }
 
 pub fn call(endpoint: &str, body: Value) -> Result<Value> {
@@ -24,14 +30,24 @@ pub fn call(endpoint: &str, body: Value) -> Result<Value> {
 
 fn call_with_context(endpoint: &str, mut body: Value, context: Value) -> Result<Value> {
     body["context"] = context;
+    let visitor = body
+        .pointer("/context/client/visitorData")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let version_header = ("X-YouTube-Client-Version", WEB_VERSION);
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("X-YouTube-Client-Name", "1"),
+        version_header,
+        ("Origin", "https://www.youtube.com"),
+    ];
+    if !visitor.is_empty() {
+        headers.push(("X-Goog-Visitor-Id", &visitor));
+    }
     http::post_json(
         &format!("{BASE}/{endpoint}?prettyPrint=false"),
         &body,
-        &[
-            ("X-YouTube-Client-Name", "1"),
-            ("X-YouTube-Client-Version", WEB_VERSION),
-            ("Origin", "https://www.youtube.com"),
-        ],
+        &headers,
     )
 }
 
