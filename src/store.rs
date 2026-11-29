@@ -159,6 +159,9 @@ pub struct Settings {
     pub always_show_tab_bar: bool,
     /// drop the built page of a tab nobody looked at for this many minutes (0 = never)
     pub tab_sleep_min: u32,
+    /// share of the home feed that must be new videos, in percent; the rest comes
+    /// from subscribed channels the user has already seen
+    pub feed_new_percent: u8,
 }
 
 impl Default for Settings {
@@ -240,6 +243,7 @@ impl Default for Settings {
             eq_preset: "flat".into(),
             always_show_tab_bar: false,
             tab_sleep_min: 15,
+            feed_new_percent: 85,
             download_dir: dirs::download_dir()
                 .map(|d| d.join("Stream Tube").to_string_lossy().into_owned())
                 .unwrap_or_default(),

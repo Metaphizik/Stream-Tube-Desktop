@@ -417,6 +417,65 @@ fn text_field(st: &Entity<InputState>, w: f32, cx: &App) -> impl IntoElement {
 
 impl SettingsPage {
     /// The right control for a choice: inline buttons for up to 3 options, a dropdown above that.
+    /// A percentage track: twenty cells, five percent each. Clicking a cell sets
+    /// the value, the filled part shows where it stands.
+    fn percent_track(&self, id: &'static str, cur: u8, set: fn(&mut Settings, u8), cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let cur = cur.min(100);
+        let mut track = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .id(SharedString::from(format!("{id}-track")))
+                    .h(px(10.))
+                    .w(px(220.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(p.chip)
+                    .children((0..20).map(|n| {
+                        let filled = (n as u16 + 1) * 5 <= cur as u16;
+                        let value = ((n as u8) + 1) * 5;
+                        div()
+                            .id(SharedString::from(format!("{id}-{n}")))
+                            .flex_1()
+                            .h_full()
+                            .cursor_pointer()
+                            .when(filled, |d| d.bg(p.accent))
+                            .when(!filled, move |d| d.hover(move |s| s.bg(p.hover)))
+                            .on_click(move |_, window, cx| {
+                                store::update_settings(|s| set(s, value));
+                                after_change(id, window, cx);
+                            })
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(46.))
+                    .text_sm()
+                    .text_color(p.text)
+                    .child(format!("{}%", cur)),
+            );
+        track = track.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(pill(SharedString::from(format!("{id}-100")), None, "100%", cx).on_click(move |_, window, cx| {
+                    store::update_settings(|s| set(s, 100));
+                    after_change(id, window, cx);
+                }))
+                .child(pill(SharedString::from(format!("{id}-85")), None, "85%", cx).on_click(move |_, window, cx| {
+                    store::update_settings(|s| set(s, 85));
+                    after_change(id, window, cx);
+                })),
+        );
+        track.into_any_element()
+    }
+
     fn choice<T: PartialEq + Clone + 'static>(&self, id: &'static str, options: &[(T, &str)], cur: T, set: fn(&mut Settings, T), cx: &mut Context<Self>) -> AnyElement {
         if options.len() <= 3 {
             return segmented(id, options, cur, set, cx).into_any_element();
@@ -723,6 +782,12 @@ impl SettingsPage {
             .child(row("Thumbnail corners", "", self.choice("radius", &[(0.0f32, "Square"), (6.0, "Small"), (12.0, "Rounded"), (18.0, "Large")], s.thumb_radius, |s, v| s.thumb_radius = v, cx), cx))
             .child(row("Up next thumbnail size", "", self.choice("up-next-thumbnail-size", store::UP_NEXT_THUMBNAIL_SIZES, s.up_next_thumbnail_width, |s, v| s.up_next_thumbnail_width = v, cx), cx))
             .child(row("Grid columns", "", self.choice("cols", &[(0u32, "Auto"), (3, "3"), (4, "4"), (5, "5"), (6, "6")], s.grid_columns, |s, v| s.grid_columns = v, cx), cx))
+            .child(row(
+                "Доля новых видео в ленте",
+                "Сколько лента отдаёт нового, остальное — повтор из подписок",
+                self.percent_track("feed-new", s.feed_new_percent, |s, v| s.feed_new_percent = v, cx),
+                cx,
+            ))
             .child(row("Play videos on hover", "Muted preview when the pointer rests on a thumbnail", switch("hovp", s.hover_preview, |s, v| s.hover_preview = v, cx), cx))
             .child(row("Region", "Trending, Explore and search results", self.dropdown("dd-region", crate::locale::REGIONS, s.region.clone(), |s, v| s.region = v, cx), cx))
             .child(row("YouTube language", "Titles, dates and YouTube's text", self.dropdown("dd-lang", crate::locale::LANGUAGES, s.language.clone(), |s, v| s.language = v, cx), cx))

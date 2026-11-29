@@ -21,9 +21,9 @@ const WEB: &str = "web:";
 const SHOWN_KEY: &str = "feed_shown";
 /// How many shown ids to keep; older ones fall off.
 const SHOWN_MAX: usize = 4000;
-/// Share of the feed kept for videos from subscribed channels, as a fraction
-/// of the new part: about one in six, roughly 15 percent.
-const SUBSCRIBED_PER_NEW: usize = 6;
+/// How often a kept (already seen) video is inserted between the new ones when
+/// the setting says "everything new": not too pushy, one in six.
+const KEEP_EVERY: usize = 6;
 
 fn id_of(i: &Item) -> Option<String> {
     if let Item::Video(v) = i {
@@ -76,24 +76,37 @@ fn freshen(items: Vec<Item>) -> Vec<Item> {
     let mut rng = rand::rng();
     let shown = shown_set();
     let subs: std::collections::HashSet<String> = store::subscriptions().into_iter().map(|s| s.channel_id).collect();
-    let (mut fresh, mut known): (Vec<Item>, Vec<Item>) =
+    let (mut fresh, known): (Vec<Item>, Vec<Item>) =
         items.into_iter().partition(|i| id_of(i).map(|x| !shown.contains(&x)).unwrap_or(true));
-    // from the already-seen part keep only subscribed channels, and only a little
-    known.retain(|i| match i {
-        Item::Video(v) => v.channel_id.as_ref().map(|c| subs.contains(c)).unwrap_or(false),
-        _ => false,
-    });
-    let keep = (fresh.len() / SUBSCRIBED_PER_NEW).clamp(1, 4).min(known.len());
-    known.shuffle(&mut rng);
-    known.truncate(keep);
+    // from the already-seen part only videos of subscribed channels: that is the
+    // one repetition worth having
+    let mut subscribed: Vec<Item> = known
+        .into_iter()
+        .filter(|i| match i {
+            Item::Video(v) => v.channel_id.as_ref().map(|c| subs.contains(c)).unwrap_or(false),
+            _ => false,
+        })
+        .collect();
+    subscribed.shuffle(&mut rng);
     // keep the feed's rough order but mix it within small windows
     for chunk in fresh.chunks_mut(8) {
         chunk.shuffle(&mut rng);
     }
-    let mut fresh = fresh;
-    // one subscribed video every seven slots, the rest is new
-    for (n, item) in known.into_iter().enumerate() {
-        let at = ((n + 1) * SUBSCRIBED_PER_NEW).min(fresh.len());
+    // how many seen videos the setting allows next to this many new ones
+    let pct = (store::settings_snapshot().feed_new_percent as usize).clamp(0, 100);
+    let keep = if pct >= 100 {
+        0
+    } else if fresh.is_empty() {
+        // nothing new at all: fall back to a short page of subscriptions
+        subscribed.len().min(8)
+    } else {
+        (fresh.len() * (100 - pct) / pct.max(1)).min(subscribed.len())
+    };
+    let mut kept: Vec<Item> = subscribed.into_iter().take(keep).collect();
+    // spread them evenly instead of pushing everything to the tail
+    let step = (fresh.len() / (kept.len() + 1)).max(1);
+    for (n, item) in kept.drain(..).enumerate() {
+        let at = ((n + 1) * step).min(fresh.len());
         fresh.insert(at, item);
     }
     remember_shown(&fresh);
