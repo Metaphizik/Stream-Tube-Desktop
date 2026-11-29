@@ -782,27 +782,6 @@ impl Render for HomePage {
             .child(div().flex_1().min_h_0().child(scroll_viewport(
                 "home-scroll", &self.scroll, body, window, cx,
             )))
-            .when(
-                self.continuation.is_some()
-                    || !self.tails.is_empty()
-                    || (self.chip == 0 && self.more_sources < EXPLORE.len() + MORE_QUERIES.len()),
-                |d| {
-                d.child(
-                    div().flex().justify_center().items_center().py_2().child(
-                        chip("load-more", t("Load more"), false, cx).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                if this.loading_more {
-                                    return;
-                                }
-                                this.loading_more = true;
-                                this.top_ups = 0;
-                                this.load_more(cx);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-                )
-            })
     }
 }
 
