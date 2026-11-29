@@ -1651,7 +1651,40 @@ impl AppView {
         self.next_tab_id += 1;
         // right after the current tab, like a browser
         let at = self.active_tab + 1;
-        self.tabs.insert(at, Tab::new(id, route, false));
+        let opened = Tab::new(id, route.clone(), false);
+        self.tabs.insert(at, opened);
+        // the tab is not built until it is shown, so ask YouTube for the name
+        // separately: a title costs one small request, not a whole page
+        if let Route::Watch { id: video, .. } = &route {
+            if store::video_title(video).is_none() {
+                let video = video.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = blocking({
+                        let video = video.clone();
+                        move || {
+                            let url = format!(
+                                "https://www.youtube.com/oembed?url={}&format=json",
+                                crate::api::http::urlencode(&format!("https://www.youtube.com/watch?v={video}"))
+                            );
+                            crate::api::http::get_json(&url)
+                        }
+                    })
+                    .await;
+                    let Ok(json) = res else { return };
+                    let Some(title) = json.get("title").and_then(|t| t.as_str()).map(str::to_string) else {
+                        return;
+                    };
+                    store::remember_video_title(&video, &title);
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
+                            tab.title = Some(title);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
         if switch {
             self.switch_tab(at, window, cx);
         } else {
@@ -3043,7 +3076,7 @@ impl AppView {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(56.))
+            .h(px(TOP_BAR_H))
             .pl_4()
             .bg(p.bg)
             .child(
@@ -3495,7 +3528,7 @@ impl AppView {
                 .left_0()
                 .right_0()
                 .bottom_0()
-                .top(px(56.))
+                .top(px(TOP_BAR_H))
                 .flex()
                 .child(
                     div()
@@ -4424,12 +4457,16 @@ pub fn restore_window(window: &mut Window) {
     }
 }
 
+/// Height of the window's own top bar. Kept short so the minimise / maximise /
+/// close buttons come out square instead of tall rectangles.
+pub const TOP_BAR_H: f32 = 45.0;
+
 /// Empty top-bar space that moves the window (with snap and double-click maximize).
 fn drag_gap(id: &'static str) -> Stateful<Div> {
     let gap = div()
         .id(id)
         .relative()
-        .h(px(56.))
+        .h(px(TOP_BAR_H))
         .window_control_area(WindowControlArea::Drag)
         .child(control_rect(WindowControlArea::Drag));
     #[cfg(target_os = "linux")]
@@ -4453,8 +4490,8 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
             .flex_none()
             .items_center()
             .justify_center()
-            .w(px(46.))
-            .h(px(56.))
+            .w(px(44.))
+            .h(px(TOP_BAR_H - 1.))
             .relative()
             .text_color(p.text)
             .window_control_area(area)

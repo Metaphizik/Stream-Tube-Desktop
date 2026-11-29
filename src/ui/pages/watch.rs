@@ -1637,11 +1637,11 @@ impl WatchPage {
         };
         let width = ui.content_width.max(px(320.));
         // the page area: the window minus the top bar and the music bar
-        let height = (ui.viewport.height - px(56. + music::BAR_HEIGHT)).max(px(240.));
+        let height = (ui.viewport.height - px(crate::ui::app::TOP_BAR_H + music::BAR_HEIGHT)).max(px(240.));
         let two_col = width > px(900.);
         let side_w = if two_col { px(440.) } else { width };
         let art_w = if two_col { width - side_w - px(48.) } else { width };
-        let art_h = height - px(48. + 56. + 72.);
+        let art_h = height - px(48. + crate::ui::app::TOP_BAR_H + 72.);
 
         let segment = |label: &'static str, video: bool| {
             let active = m.video == video;
@@ -1909,11 +1909,11 @@ impl Render for WatchPage {
         let two_col = avail > px(1000.);
         // the main column grows with the window, as long as the player still fits
         // below the top bar with the start of the title showing (#230)
-        let max_primary = ((vp.height - px(56. + 120.)) * (16. / 9.)).max(px(1280.));
+        let max_primary = ((vp.height - px(crate::ui::app::TOP_BAR_H + 120.)) * (16. / 9.)).max(px(1280.));
         let primary_w = if two_col { (avail - side_w - px(24.)).min(max_primary) } else { avail };
         let full_height = theater && settings.theater_full_height;
         let player_h = if theater {
-            (vp.width * (9. / 16.)).min(vp.height - px(56. + 120.))
+            (vp.width * (9. / 16.)).min(vp.height - px(crate::ui::app::TOP_BAR_H + 120.))
         } else {
             primary_w * (9. / 16.)
         };
