@@ -37,10 +37,11 @@ struct FeedPage {
 }
 
 fn id_of(i: &Item) -> Option<String> {
-    if let Item::Video(v) = i {
-        Some(v.id.clone())
-    } else {
-        None
+    match i {
+        Item::Video(v) => Some(v.id.clone()),
+        // playlists repeated on every extra page unless they are remembered too
+        Item::Playlist(p) => Some(format!("pl:{}", p.id)),
+        Item::Channel(c) => Some(format!("ch:{}", c.id)),
     }
 }
 
@@ -568,7 +569,9 @@ impl HomePage {
                             if let Some(c) = p.continuation {
                                 next.push(c);
                             }
-                            items.extend(p.items);
+                            // the feed is videos; the playlists of an explore page would
+                            // repeat on every page and look like spam
+                            items.extend(p.items.into_iter().filter(|i| matches!(i, Item::Video(_))));
                         }
                     }
                     return Ok(FeedPage { items, cont: None, tails: next });
@@ -581,7 +584,9 @@ impl HomePage {
                         if let Some(c) = p.continuation {
                             next.push(c);
                         }
-                        items.extend(p.items);
+                        // videos only: a page of playlists repeated over and over reads
+                        // as spam in the feed
+                        items.extend(p.items.into_iter().filter(|i| matches!(i, Item::Video(_))));
                     }
                 }
                 Ok(FeedPage { items, cont: None, tails: next })
