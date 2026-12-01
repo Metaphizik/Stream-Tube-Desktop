@@ -1054,6 +1054,26 @@ fn taste_learn_step(video_id: &str, fraction: f64) {
     }
 }
 
+/// The strongest words (or channels) the taste has learned.
+pub fn taste_top(kind: &str, limit: usize) -> Vec<(String, f64)> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let conn = db().lock();
+    let mut stmt = match conn.prepare("SELECT name, score, at FROM taste WHERE kind=?1 ORDER BY score DESC LIMIT ?2") {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt.query_map(params![kind, limit as i64], |r| {
+        let name: String = r.get(0)?;
+        let score: f64 = r.get(1)?;
+        let at: i64 = r.get(2)?;
+        Ok((name, score * 0.5_f64.powf(((now - at).max(0) as f64) / TASTE_HALF_LIFE_MS)))
+    });
+    match rows {
+        Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Re-learns taste from the watch history already on disk, once.
 pub fn taste_rebuild() {
     let entries = history_list("", 2000);

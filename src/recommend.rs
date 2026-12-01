@@ -194,6 +194,56 @@ pub fn rank(items: Vec<Item>) -> Vec<Item> {
     out
 }
 
+
+/// Where the endless feed takes its next page from: related videos of what was
+/// watched here, then searches by the words the taste likes most, then the
+/// channels of the subscriptions. Ordered, so every page is a different source.
+fn more_sources() -> (Vec<String>, Vec<String>, Vec<String>) {
+    use std::collections::HashSet;
+    let history = crate::store::history_list("", 200);
+    let mut channels: HashSet<String> = HashSet::new();
+    let seeds: Vec<String> = history
+        .iter()
+        .map(|h| &h.video)
+        .filter(|v| !v.is_short)
+        .filter(|v| channels.insert(v.channel_id.clone().unwrap_or_else(|| v.channel_name.clone())))
+        .map(|v| v.id.clone())
+        .collect();
+    let words: Vec<String> = crate::store::taste_top("word", 12).into_iter().map(|(w, _)| w).collect();
+    let subs: Vec<String> = crate::store::subscriptions().into_iter().map(|s| s.channel_id).collect();
+    (seeds, words, subs)
+}
+
+/// How many sources the endless feed can take pages from.
+pub fn more_total() -> usize {
+    let (seeds, words, subs) = more_sources();
+    seeds.len() + words.len() + subs.len()
+}
+
+/// One more page for the endless feed, from the step-th source. Empty when the
+/// sources run out.
+pub fn more(step: usize) -> Vec<Item> {
+    let (seeds, words, subs) = more_sources();
+    let watched: HashSet<String> = crate::store::history_list("", 400).iter().map(|h| h.video.id.clone()).collect();
+    let mut items: Vec<Item> = Vec::new();
+    if step < seeds.len() {
+        if let Ok(next) = innertube::watch_next(&seeds[step], None) {
+            items = videos(next.related).into_iter().filter(|v| !watched.contains(&v.id)).map(Item::Video).collect();
+        }
+    } else if step - seeds.len() < words.len() {
+        let word = &words[step - seeds.len()];
+        if let Ok(page) = innertube::search(word, &Default::default()) {
+            items = videos(page.items).into_iter().filter(|v| !watched.contains(&v.id)).map(Item::Video).collect();
+        }
+    } else if step - seeds.len() - words.len() < subs.len() {
+        let channel = &subs[step - seeds.len() - words.len()];
+        if let Ok(page) = innertube::explore_videos(channel) {
+            items = videos(page.items).into_iter().filter(|v| !watched.contains(&v.id)).map(Item::Video).collect();
+        }
+    }
+    rank(items)
+}
+
 fn videos(items: Vec<Item>) -> Vec<VideoItem> {
     items
         .into_iter()
@@ -203,3 +253,5 @@ fn videos(items: Vec<Item>) -> Vec<VideoItem> {
         })
         .collect()
 }
+
+

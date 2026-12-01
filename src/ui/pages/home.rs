@@ -554,7 +554,8 @@ impl HomePage {
         let tok = self.continuation.clone();
         let tails = self.tails.clone();
         let done = self.more_sources;
-        let sources_left = self.chip == 0 && self.more_sources < EXPLORE.len() + MORE_QUERIES.len();
+        let sources_left = self.chip == 0
+            && self.more_sources < crate::recommend::more_total() + EXPLORE.len() + MORE_QUERIES.len();
         if tok.is_none() && tails.is_empty() && !sources_left {
             self.loading_more = false;
             return;
@@ -587,13 +588,17 @@ impl HomePage {
                         tails: Vec::new(), sources: 0 });
                 }
                 if tails.is_empty() {
-                    // YouTube no longer hands out continuation tokens for these
-                    // pages, so the feed is topped up from a queue of sources:
-                    // every category's "Videos" tab, then a set of broad queries.
-                    // Each press takes the next unused sources, so the same videos
-                    // never come back.
+                    // Сначала личные источники: «похожие» на просмотренное, поиск по
+                    // словам, которые нравятся, каналы подписок. По одной странице
+                    // за раз, чтобы каждая догрузка была новой.
+                    let liked_total = crate::recommend::more_total();
+                    if done < liked_total {
+                        let items = crate::recommend::more(done);
+                        return Ok(FeedPage { items, cont: None, tails: Vec::new(), sources: done + 1 });
+                    }
+                    // Когда личные кончились — общие категории и широкий поиск.
                     let total = EXPLORE.len() + MORE_QUERIES.len();
-                    let mut index = done;
+                    let mut index = done.saturating_sub(liked_total);
                     let mut items = Vec::new();
                     let mut next: Vec<String> = Vec::new();
                     while index < total && items.len() < 60 {
@@ -611,7 +616,7 @@ impl HomePage {
                             items.extend(p.items.into_iter().filter(|i| matches!(i, Item::Video(_))));
                         }
                     }
-                    return Ok(FeedPage { items, cont: None, tails: next, sources: index });
+                    return Ok(FeedPage { items, cont: None, tails: next, sources: index + liked_total });
                 }
                 // the stitched feed: one more page from every category it was built from
                 let mut items = Vec::new();
@@ -788,7 +793,9 @@ impl Render for HomePage {
                         && !self.loading_more
                         && (self.continuation.is_some()
                             || !self.tails.is_empty()
-                            || (self.chip == 0 && self.more_sources < EXPLORE.len() + MORE_QUERIES.len()))
+                            || (self.chip == 0
+                                && self.more_sources
+                                    < crate::recommend::more_total() + EXPLORE.len() + MORE_QUERIES.len()))
                         && near_bottom(&self.scroll, 900.0)
                     {
                         self.loading_more = true;
