@@ -88,8 +88,108 @@ pub fn for_you() -> Vec<Item> {
             break;
         }
     }
+    // теперь порядок задаёт вкус: канал и слова из названия, накопленные из
+    // того, что здесь действительно смотрели
+    let mut scored: Vec<(f64, VideoItem)> = out
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Video(v) => Some(v),
+            _ => None,
+        })
+        .map(|v| (crate::store::taste_score(&v), v))
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    // верх — то, что нравится; каждое четвёртое место отдаём хвосту, чтобы
+    // лента не замкнулась на одном и том же
+    let split = (scored.len() * 7) / 10;
+    let (head, tail) = scored.split_at(split.min(scored.len()));
+    let mut tail_videos: Vec<VideoItem> = tail.iter().map(|(_, v)| v.clone()).collect();
+    {
+        use rand::seq::SliceRandom;
+        tail_videos.shuffle(&mut rand::rng());
+    }
+    let mut out: Vec<Item> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < head.len() || j < tail_videos.len() {
+        if out.len() % 4 == 3 && j < tail_videos.len() {
+            out.push(Item::Video(tail_videos[j].clone()));
+            j += 1;
+        } else if i < head.len() {
+            out.push(Item::Video(head[i].1.clone()));
+            i += 1;
+        } else if j < tail_videos.len() {
+            out.push(Item::Video(tail_videos[j].clone()));
+            j += 1;
+        } else {
+            break;
+        }
+    }
     if !out.is_empty() {
         *CACHE.lock() = Some((out.clone(), Instant::now(), mark));
+    }
+    out
+}
+
+
+
+/// Only Russian or English: Cyrillic in the title means we can read it, plain
+/// Latin without accents means English. Anything else (Turkish ı/ğ, Spanish ñ,
+/// CJK, Greek) is dropped — the audio track would not be any use either.
+pub fn wanted_language(title: &str) -> bool {
+    if title.trim().is_empty() {
+        return true;
+    }
+    if title
+        .chars()
+        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+    {
+        return true;
+    }
+    title
+        .chars()
+        .all(|c| c.is_ascii() || !c.is_alphabetic())
+}
+
+/// Orders videos by the local taste, keeping every fourth place for the tail so
+/// the feed does not close in on one channel. Used for the account feed too.
+pub fn rank(items: Vec<Item>) -> Vec<Item> {
+    let videos: Vec<VideoItem> = items
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Video(v) if wanted_language(&v.title) => Some(v),
+            _ => None,
+        })
+        .collect();
+    if videos.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(f64, VideoItem)> = videos
+        .into_iter()
+        .map(|v| (crate::store::taste_score(&v), v))
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let split = (scored.len() * 7) / 10;
+    let (head, tail) = scored.split_at(split.min(scored.len()));
+    let mut tail_videos: Vec<VideoItem> = tail.iter().map(|(_, v)| v.clone()).collect();
+    {
+        use rand::seq::SliceRandom;
+        tail_videos.shuffle(&mut rand::rng());
+    }
+    let mut out: Vec<Item> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < head.len() || j < tail_videos.len() {
+        if out.len() % 4 == 3 && j < tail_videos.len() {
+            out.push(Item::Video(tail_videos[j].clone()));
+            j += 1;
+        } else if i < head.len() {
+            out.push(Item::Video(head[i].1.clone()));
+            i += 1;
+        } else if j < tail_videos.len() {
+            out.push(Item::Video(tail_videos[j].clone()));
+            j += 1;
+        } else {
+            break;
+        }
     }
     out
 }

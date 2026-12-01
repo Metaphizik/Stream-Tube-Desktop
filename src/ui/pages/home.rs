@@ -387,6 +387,15 @@ impl HomePage {
         let mut from_cache = false;
         if chip == 0 && !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             if let Some(items) = cached_home() {
+                // the feed kept on disk may hold titles from before the language
+                // filter existed
+                let items: Vec<Item> = items
+                    .into_iter()
+                    .filter(|i| match i {
+                        Item::Video(v) => crate::recommend::wanted_language(&v.title),
+                        _ => true,
+                    })
+                    .collect();
                 self.items = Load::Ready(Arc::new(items));
                 from_cache = true;
             }
@@ -400,7 +409,7 @@ impl HomePage {
                         match crate::api::web::home() {
                             Ok(p) if !p.items.is_empty() => {
                                 return Ok(FeedPage {
-                                    items: freshen(p.items),
+                                    items: crate::recommend::rank(freshen(p.items)),
                                     cont: p.continuation.map(|c| format!("{WEB}{c}")),
                                     tails: Vec::new(), sources: 0 })
                             }
@@ -420,7 +429,7 @@ impl HomePage {
                             // shown as soon as the first page is in; the next page loads
                             // when scrolling, instead of making the start wait for it
                             return Ok(FeedPage {
-                                items: freshen(p.items),
+                                items: crate::recommend::rank(freshen(p.items)),
                                 cont: p.continuation.map(|c| format!("{ACCOUNT}{c}")),
                                 tails: Vec::new(), sources: 0 });
                         }
@@ -632,7 +641,8 @@ impl HomePage {
                 this.loading_more = false;
                 if let Ok(page) = res {
                     // the extra pages are filtered the same way: only new videos
-                    let extra = novel(page.items);
+                    // and the extra pages follow the same taste order
+                    let extra = crate::recommend::rank(novel(page.items));
                     let empty = extra.is_empty();
                     if let Some(items) = this.items.ready_mut() {
                         Arc::make_mut(items).extend(extra);

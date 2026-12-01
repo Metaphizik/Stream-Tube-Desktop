@@ -501,7 +501,8 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
      CREATE TABLE IF NOT EXISTS search_history (query TEXT PRIMARY KEY, at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS channel_speed (channel_id TEXT PRIMARY KEY, speed REAL NOT NULL);
-     CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);";
+     CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS taste (kind TEXT NOT NULL, name TEXT NOT NULL, score REAL NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(kind, name));";
 
 /// Opens the database and checks it. A damaged one (its pages no longer agree
 /// with each other, so lookups can return another row's data) is rebuilt from
@@ -896,11 +897,201 @@ fn write_local_progress(conn: &mut Connection, video_id: &str, progress: f64, du
     Ok(())
 }
 
+// ───────────────────────── вкусы ─────────────────────────
+
+/// Half-life of a taste score: after this long an old preference weighs half.
+const TASTE_HALF_LIFE_MS: f64 = 45.0 * 86_400_000.0;
+
+/// Words too common to say anything about taste.
+const TASTE_STOP: &[&str] = &[
+    "this", "that", "with", "from", "your", "have", "what", "when", "will", "just", "they", "them",
+    "there", "their", "video", "official", "music", "part", "best", "full", "new", "how", "why",
+    "для", "что", "как", "это", "или", "его", "она", "они", "был", "была", "было", "если", "только",
+    "очень", "тоже", "всех", "весь", "всё", "про", "без", "при", "над", "под", "чем", "кто", "где",
+    "видео", "часть", "новый", "новая", "лучшее", "лучших", "official",
+];
+
+/// The words of a title worth remembering: long enough, not a stop word.
+fn taste_words(title: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in title.split(|c: char| !c.is_alphanumeric()) {
+        let word = raw.to_lowercase();
+        if word.chars().count() < 4 || TASTE_STOP.contains(&word.as_str()) {
+            continue;
+        }
+        if !out.contains(&word) {
+            out.push(word);
+        }
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// How much a watch says about taste, from the share actually watched.
+fn taste_weight(fraction: f64) -> f64 {
+    if fraction < 0.03 {
+        -0.35
+    } else if fraction < 0.2 {
+        0.15
+    } else if fraction < 0.6 {
+        0.5
+    } else if fraction < 0.9 {
+        0.9
+    } else {
+        1.3
+    }
+}
+
+fn taste_bump(conn: &Connection, kind: &str, name: &str, delta: f64, now_ms: i64) -> Result<()> {
+    let current: Option<(f64, i64)> = conn
+        .query_row("SELECT score, at FROM taste WHERE kind=?1 AND name=?2", params![kind, name], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let kept = match current {
+        Some((score, at)) => {
+            let age = (now_ms - at).max(0) as f64;
+            score * 0.5_f64.powf(age / TASTE_HALF_LIFE_MS)
+        }
+        None => 0.0,
+    };
+    conn.execute(
+        "INSERT INTO taste(kind, name, score, at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(kind, name) DO UPDATE SET score=excluded.score, at=excluded.at",
+        params![kind, name, kept + delta, now_ms],
+    )?;
+    Ok(())
+}
+
+/// Records what a watch says about taste: the channel and the words of the title.
+pub fn taste_learn(v: &VideoItem, fraction: f64) {
+    if !settings_snapshot().history_enabled {
+        return;
+    }
+    let weight = taste_weight(fraction);
+    let channel = v.channel_id.clone().unwrap_or_else(|| v.channel_name.clone());
+    let words = taste_words(&v.title);
+    let now = chrono::Utc::now().timestamp_millis();
+    let result = (|| -> Result<()> {
+        let conn = db().lock();
+        let tx = conn.unchecked_transaction()?;
+        if !channel.is_empty() {
+            taste_bump(&tx, "channel", &channel, weight, now)?;
+        }
+        for word in words {
+            taste_bump(&tx, "word", &word, weight * 0.5, now)?;
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("streamtube: could not update taste: {error}");
+    }
+}
+
+/// How much the local taste likes a video: its channel plus the words of its title.
+pub fn taste_score(v: &VideoItem) -> f64 {
+    let channel = v.channel_id.clone().unwrap_or_else(|| v.channel_name.clone());
+    let words = taste_words(&v.title);
+    let now = chrono::Utc::now().timestamp_millis();
+    let conn = db().lock();
+    let read = |kind: &str, name: &str| -> f64 {
+        conn.query_row("SELECT score, at FROM taste WHERE kind=?1 AND name=?2", params![kind, name], |r| {
+            let score: f64 = r.get(0)?;
+            let at: i64 = r.get(1)?;
+            Ok(score * 0.5_f64.powf(((now - at).max(0) as f64) / TASTE_HALF_LIFE_MS))
+        })
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0.0)
+    };
+    let mut total = if channel.is_empty() { 0.0 } else { read("channel", &channel) };
+    for word in words {
+        total += read("word", &word);
+    }
+    total
+}
+
+/// Learns from a watch, one step at a time: opening a video is weak evidence,
+/// finishing it is strong, and the same step is not counted twice.
+fn taste_learn_step(video_id: &str, fraction: f64) {
+    use std::collections::HashMap;
+    static STEPS: Mutex<Option<HashMap<String, u8>>> = Mutex::new(None);
+    let step = if fraction >= 0.9 {
+        4
+    } else if fraction >= 0.6 {
+        3
+    } else if fraction >= 0.2 {
+        2
+    } else if fraction >= 0.03 {
+        1
+    } else {
+        0
+    };
+    let mut guard = STEPS.lock();
+    let steps = guard.get_or_insert_with(HashMap::new);
+    if steps.get(video_id).copied().unwrap_or(0) >= step {
+        return;
+    }
+    steps.insert(video_id.to_string(), step);
+    drop(guard);
+    if step == 0 {
+        return;
+    }
+    let video = {
+        let conn = db().lock();
+        conn.query_row("SELECT json FROM history WHERE video_id=?1", [video_id], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<VideoItem>(&j).ok())
+    };
+    if let Some(video) = video {
+        taste_learn(&video, fraction);
+    }
+}
+
+/// Re-learns taste from the watch history already on disk, once.
+pub fn taste_rebuild() {
+    let entries = history_list("", 2000);
+    if entries.is_empty() {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let result = (|| -> Result<()> {
+        let conn = db().lock();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM taste", [])?;
+        for entry in entries {
+            let fraction = if entry.duration > 0.0 { (entry.progress / entry.duration).clamp(0.0, 1.0) } else { 0.5 };
+            let weight = taste_weight(fraction);
+            let channel = entry.video.channel_id.clone().unwrap_or_else(|| entry.video.channel_name.clone());
+            if !channel.is_empty() {
+                taste_bump(&tx, "channel", &channel, weight, now)?;
+            }
+            for word in taste_words(&entry.video.title) {
+                taste_bump(&tx, "word", &word, weight * 0.5, now)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("streamtube: could not rebuild taste: {error}");
+    }
+}
+
 pub fn history_progress(video_id: &str, progress: f64, duration: f64) {
     if !settings_snapshot().history_enabled || !progress.is_finite() || progress < 0.0 || !duration.is_finite() || duration < 0.0 {
         return;
     }
     let result = write_local_progress(&mut db().lock(), video_id, progress, duration, chrono::Utc::now().timestamp_millis());
+    if duration > 0.0 {
+        taste_learn_step(video_id, (progress / duration).clamp(0.0, 1.0));
+    }
     if let Err(error) = result {
         eprintln!("streamtube: could not save playback position: {error}");
     }

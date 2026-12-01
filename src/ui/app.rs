@@ -1098,6 +1098,11 @@ impl AppView {
                 .detach();
             }
         }
+        // the first run with taste scoring: learn from the history already there
+        if store::kv_get("taste_built").is_none() {
+            store::taste_rebuild();
+            store::kv_set("taste_built", "1");
+        }
         let pinned_routes: Vec<Route> = store::kv_get("pinned_tabs")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
