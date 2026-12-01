@@ -249,8 +249,11 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     }));
     let hid_id = v.id.clone();
     let hid_title = v.title.clone();
+    let hid_channel = v.channel_id.clone().unwrap_or_else(|| v.channel_name.clone());
     items.push(MenuItem::new("eye-off", t("Not interested"), move |_, cx| {
         let (id, title) = (hid_id.clone(), hid_title.clone());
+        // скрытие значит «не нравится»: минус каналу и словам сразу
+        store::taste_reject(&hid_channel, &title, 1.0);
         store::update_settings(|s| {
             if !s.hidden_videos.iter().any(|(i, _)| *i == id) {
                 s.hidden_videos.push((id, title));
@@ -263,6 +266,7 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
         let name = v.channel_name.clone();
         items.push(MenuItem::new("ban", t("Don't recommend channel"), move |_, cx| {
             let (cid, name) = (cid.clone(), name.clone());
+            store::taste_reject(&cid, "", 3.0);
             store::update_settings(|s| {
                 if !s.blocked_channels.iter().any(|(i, _)| *i == cid) {
                     s.blocked_channels.push((cid, name));

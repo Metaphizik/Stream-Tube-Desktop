@@ -1054,6 +1054,28 @@ fn taste_learn_step(video_id: &str, fraction: f64) {
     }
 }
 
+/// Records a refusal: "not interested" or "do not recommend this channel".
+/// The minus applies at once, without waiting for a watch share.
+pub fn taste_reject(channel: &str, title: &str, strength: f64) {
+    let now = chrono::Utc::now().timestamp_millis();
+    let words = taste_words(title);
+    let result = (|| -> Result<()> {
+        let conn = db().lock();
+        let tx = conn.unchecked_transaction()?;
+        if !channel.is_empty() {
+            taste_bump(&tx, "channel", channel, -strength, now)?;
+        }
+        for word in words {
+            taste_bump(&tx, "word", &word, -strength * 0.4, now)?;
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("streamtube: could not record a refusal: {error}");
+    }
+}
+
 /// The strongest words (or channels) the taste has learned.
 pub fn taste_top(kind: &str, limit: usize) -> Vec<(String, f64)> {
     let now = chrono::Utc::now().timestamp_millis();
