@@ -93,12 +93,17 @@ pub fn for_you() -> Vec<Item> {
     let mut scored: Vec<(f64, VideoItem)> = out
         .into_iter()
         .filter_map(|i| match i {
-            Item::Video(v) => Some(v),
+            Item::Video(v) if wanted_language(&v.title) => Some(v),
             _ => None,
         })
-        .map(|v| (crate::store::taste_score(&v), v))
+        .map(|v| {
+            let score = crate::store::taste_score(&v) + freshness_bonus(&v);
+            (score, v)
+        })
         .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let ordered: Vec<VideoItem> = spread_by_channel(scored.into_iter().map(|(_, v)| v).collect(), 3);
+    let scored: Vec<(f64, VideoItem)> = ordered.into_iter().map(|v| (0.0, v)).collect();
     // верх — то, что нравится; каждое четвёртое место отдаём хвосту, чтобы
     // лента не замкнулась на одном и том же
     let split = (scored.len() * 7) / 10;
@@ -150,6 +155,95 @@ pub fn wanted_language(title: &str) -> bool {
         .all(|c| c.is_ascii() || !c.is_alphabetic())
 }
 
+
+/// Words that make a video time-sensitive: news and AI releases age fast, a
+/// concert or a three-hour ASMR mix does not age at all.
+const TIMELY: &[&str] = &[
+    "новост", "news", "ии", "ai", "gpt", "llm", "нейросет", "релиз", "release", "анонс",
+    "announce", "update", "обновлен", "patch", "патч", "обзор", "review", "инсайд", "сегодня",
+    "breaking", "urgent", "срочно", "итоги",
+];
+const EVERGREEN: &[&str] = &["asmr", "relax", "sleep", "сон", "музык", "music", "mix", "live", "стрим"];
+
+/// How much freshness is worth for this video, and how quickly it fades.
+fn freshness_rank(title: &str) -> (f64, f64) {
+    let low = title.to_lowercase();
+    if EVERGREEN.iter().any(|w| low.contains(w)) {
+        // развлечение не стареет: свежесть почти не важна
+        return (0.05, 30.0);
+    }
+    if TIMELY.iter().any(|w| low.contains(w)) {
+        // новости и ИИ: свежее заметно лучше, но вкус всё равно главнее
+        return (0.9, 2.0);
+    }
+    (0.25, 14.0)
+}
+
+/// A small bonus for a fresh video, sized by how time-sensitive its topic is.
+fn freshness_bonus(v: &VideoItem) -> f64 {
+    let Some(ts) = v
+        .published_ts
+        .or_else(|| v.published_text.as_deref().and_then(crate::api::json::parse_relative_time))
+    else {
+        return 0.0;
+    };
+    let age_days = ((crate::api::json::now() - ts).max(0) as f64) / 86_400.0;
+    let (weight, tau) = freshness_rank(&v.title);
+    weight * (-age_days / tau).exp()
+}
+
+fn channel_key(v: &VideoItem) -> String {
+    v.channel_id.clone().unwrap_or_else(|| v.channel_name.clone())
+}
+
+/// Keeps one author from filling a block: no more than one video of the same
+/// channel inside a window of neighbouring places. When the batch has too few
+/// authors, the window shrinks instead of leaving a block at the end.
+fn spread_by_channel(items: Vec<VideoItem>, window: usize) -> Vec<VideoItem> {
+    let mut w = window;
+    loop {
+        let (out, clean) = spread_once(&items, w);
+        if clean || w == 0 {
+            return out;
+        }
+        w -= 1;
+    }
+}
+
+/// One greedy pass with a fixed window; the flag says whether anything clashed.
+fn spread_once(items: &[VideoItem], window: usize) -> (Vec<VideoItem>, bool) {
+    let mut out: Vec<VideoItem> = Vec::with_capacity(items.len());
+    let mut rest: Vec<VideoItem> = items.to_vec();
+    loop {
+        let mut placed = false;
+        let mut i = 0;
+        while i < rest.len() {
+            let key = channel_key(&rest[i]);
+            let clash = out.iter().rev().take(window).any(|v| channel_key(v) == key);
+            if clash {
+                i += 1;
+            } else {
+                out.push(rest.remove(i));
+                placed = true;
+            }
+        }
+        if !placed {
+            out.extend(rest);
+            break;
+        }
+    }
+    let mut clean = true;
+    for i in 0..out.len() {
+        let key = channel_key(&out[i]);
+        let from = i.saturating_sub(window);
+        if out[from..i].iter().any(|v| channel_key(v) == key) {
+            clean = false;
+            break;
+        }
+    }
+    (out, clean)
+}
+
 /// Orders videos by the local taste, keeping every fourth place for the tail so
 /// the feed does not close in on one channel. Used for the account feed too.
 pub fn rank(items: Vec<Item>) -> Vec<Item> {
@@ -165,9 +259,15 @@ pub fn rank(items: Vec<Item>) -> Vec<Item> {
     }
     let mut scored: Vec<(f64, VideoItem)> = videos
         .into_iter()
-        .map(|v| (crate::store::taste_score(&v), v))
+        .map(|v| {
+            let score = crate::store::taste_score(&v) + freshness_bonus(&v);
+            (score, v)
+        })
         .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    // один автор не должен занимать 3-4 места подряд
+    let ordered: Vec<VideoItem> = spread_by_channel(scored.into_iter().map(|(_, v)| v).collect(), 3);
+    let scored: Vec<(f64, VideoItem)> = ordered.into_iter().map(|v| (0.0, v)).collect();
     let split = (scored.len() * 7) / 10;
     let (head, tail) = scored.split_at(split.min(scored.len()));
     let mut tail_videos: Vec<VideoItem> = tail.iter().map(|(_, v)| v.clone()).collect();
@@ -191,7 +291,19 @@ pub fn rank(items: Vec<Item>) -> Vec<Item> {
             break;
         }
     }
-    out
+    // последний проход: даже подмешанный «хвост» не должен вставать блоком
+    // одного автора
+    let videos: Vec<VideoItem> = out
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Video(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    // двух проходов хватает: второй разносит то, что в первом осталось в хвосте
+    let once = spread_by_channel(videos, 3);
+    let twice = spread_by_channel(once, 3);
+    twice.into_iter().map(Item::Video).collect()
 }
 
 
@@ -253,5 +365,7 @@ fn videos(items: Vec<Item>) -> Vec<VideoItem> {
         })
         .collect()
 }
+
+
 
 
