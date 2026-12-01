@@ -255,8 +255,10 @@ pub struct HomePage {
     continuation: Option<String>,
     /// tails of the separate lists the anonymous feed is stitched from
     tails: Vec<String>,
-    /// how many extra sources the "load more" button has already drawn from
+    /// how many extra sources the feed has already drawn from
     more_sources: usize,
+    /// pages in a row that brought nothing new (the account feed runs out that way)
+    empty_pages: u8,
     loading_more: bool,
     /// how many extra pages a refresh has pulled in to fill the screen
     top_ups: u8,
@@ -351,6 +353,7 @@ impl HomePage {
             continuation: None,
             tails: Vec::new(),
             more_sources: 0,
+            empty_pages: 0,
             loading_more: false,
             top_ups: 0,
             scroll: ListState::new(0, ListAlignment::Top, px(0.)),
@@ -372,6 +375,7 @@ impl HomePage {
         self.continuation = None;
         self.tails.clear();
         self.more_sources = 0;
+        self.empty_pages = 0;
         self.loading_more = false;
         self.top_ups = 0;
         self.scroll.reset(0);
@@ -638,6 +642,19 @@ impl HomePage {
                     if page.sources > 0 {
                         this.more_sources = page.sources;
                     }
+                    // the account feed answers with pages that hold nothing new once
+                    // its few pages are spent: stop following it and let the queue
+                    // of categories and searches take over
+                    if empty {
+                        this.empty_pages = this.empty_pages.saturating_add(1);
+                        if this.empty_pages >= 2 {
+                            this.continuation = None;
+                            this.tails.clear();
+                            this.empty_pages = 0;
+                        }
+                    } else {
+                        this.empty_pages = 0;
+                    }
                     // YouTube often answers with videos that are already on screen;
                     // ask again instead of stopping in the middle of the feed
                     let short = this.items.ready().map(|i| i.len() < 18).unwrap_or(false);
@@ -784,5 +801,7 @@ impl Render for HomePage {
             )))
     }
 }
+
+
 
 
