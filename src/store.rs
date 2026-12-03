@@ -992,6 +992,42 @@ pub fn taste_learn(v: &VideoItem, fraction: f64) {
 }
 
 /// How much the local taste likes a video: its channel plus the words of its title.
+/// Scores a whole page at once: reads the taste table one time instead of
+/// running a query per word per video, so a 400-item page costs one read.
+pub fn taste_scores(videos: &[VideoItem]) -> Vec<f64> {
+    use std::collections::HashMap;
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut map: HashMap<String, f64> = HashMap::new();
+    {
+        let conn = db().lock();
+        if let Ok(mut stmt) = conn.prepare("SELECT kind, name, score, at FROM taste") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    format!("{}:{}", r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            }) {
+                for (key, score, at) in rows.flatten() {
+                    let faded = score * 0.5_f64.powf(((now - at).max(0) as f64) / TASTE_HALF_LIFE_MS);
+                    map.insert(key, faded);
+                }
+            }
+        }
+    }
+    videos
+        .iter()
+        .map(|v| {
+            let channel = v.channel_id.clone().unwrap_or_else(|| v.channel_name.clone());
+            let mut total = map.get(&format!("channel:{channel}")).copied().unwrap_or(0.0);
+            for word in taste_words(&v.title) {
+                total += map.get(&format!("word:{word}")).copied().unwrap_or(0.0);
+            }
+            total
+        })
+        .collect()
+}
+
 pub fn taste_score(v: &VideoItem) -> f64 {
     let channel = v.channel_id.clone().unwrap_or_else(|| v.channel_name.clone());
     let words = taste_words(&v.title);

@@ -90,16 +90,18 @@ pub fn for_you() -> Vec<Item> {
     }
     // теперь порядок задаёт вкус: канал и слова из названия, накопленные из
     // того, что здесь действительно смотрели
-    let mut scored: Vec<(f64, VideoItem)> = out
+    let kept: Vec<VideoItem> = out
         .into_iter()
         .filter_map(|i| match i {
             Item::Video(v) if wanted_language(&v.title) => Some(v),
             _ => None,
         })
-        .map(|v| {
-            let score = crate::store::taste_score(&v) + freshness_bonus(&v);
-            (score, v)
-        })
+        .collect();
+    let taste = crate::store::taste_scores(&kept);
+    let mut scored: Vec<(f64, VideoItem)> = kept
+        .into_iter()
+        .zip(taste)
+        .map(|(v, taste)| (taste + freshness_bonus(&v), v))
         .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let ordered: Vec<VideoItem> = spread_by_channel(scored.into_iter().map(|(_, v)| v).collect(), 3);
@@ -257,12 +259,11 @@ pub fn rank(items: Vec<Item>) -> Vec<Item> {
     if videos.is_empty() {
         return Vec::new();
     }
+    let taste = crate::store::taste_scores(&videos);
     let mut scored: Vec<(f64, VideoItem)> = videos
         .into_iter()
-        .map(|v| {
-            let score = crate::store::taste_score(&v) + freshness_bonus(&v);
-            (score, v)
-        })
+        .zip(taste)
+        .map(|(v, taste)| (taste + freshness_bonus(&v), v))
         .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     // один автор не должен занимать 3-4 места подряд

@@ -257,6 +257,9 @@ pub struct HomePage {
     tails: Vec<String>,
     /// how many extra sources the feed has already drawn from
     more_sources: usize,
+    /// Сколько личных источников у ленты: считается один раз при загрузке,
+    /// а не в каждом кадре отрисовки.
+    liked_total: usize,
     /// pages in a row that brought nothing new (the account feed runs out that way)
     empty_pages: u8,
     loading_more: bool,
@@ -353,6 +356,7 @@ impl HomePage {
             continuation: None,
             tails: Vec::new(),
             more_sources: 0,
+            liked_total: 0,
             empty_pages: 0,
             loading_more: false,
             top_ups: 0,
@@ -375,6 +379,7 @@ impl HomePage {
         self.continuation = None;
         self.tails.clear();
         self.more_sources = 0;
+        self.liked_total = 0;
         self.empty_pages = 0;
         self.loading_more = false;
         self.top_ups = 0;
@@ -554,8 +559,12 @@ impl HomePage {
         let tok = self.continuation.clone();
         let tails = self.tails.clone();
         let done = self.more_sources;
+        if self.liked_total == 0 {
+            self.liked_total = crate::recommend::more_total();
+        }
+        let liked_total = self.liked_total;
         let sources_left = self.chip == 0
-            && self.more_sources < crate::recommend::more_total() + EXPLORE.len() + MORE_QUERIES.len();
+            && self.more_sources < liked_total + EXPLORE.len() + MORE_QUERIES.len();
         if tok.is_none() && tails.is_empty() && !sources_left {
             self.loading_more = false;
             return;
@@ -591,7 +600,6 @@ impl HomePage {
                     // Сначала личные источники: «похожие» на просмотренное, поиск по
                     // словам, которые нравятся, каналы подписок. По одной странице
                     // за раз, чтобы каждая догрузка была новой.
-                    let liked_total = crate::recommend::more_total();
                     if done < liked_total {
                         let items = crate::recommend::more(done);
                         return Ok(FeedPage { items, cont: None, tails: Vec::new(), sources: done + 1 });
@@ -795,7 +803,7 @@ impl Render for HomePage {
                             || !self.tails.is_empty()
                             || (self.chip == 0
                                 && self.more_sources
-                                    < crate::recommend::more_total() + EXPLORE.len() + MORE_QUERIES.len()))
+                                    < self.liked_total + EXPLORE.len() + MORE_QUERIES.len()))
                         && near_bottom(&self.scroll, 900.0)
                     {
                         self.loading_more = true;
