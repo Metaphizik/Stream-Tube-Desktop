@@ -832,7 +832,7 @@ pub struct AppView {
     /// coloured groups of tabs, drawn after the pinned tabs
     islands: Vec<Island>,
     next_island_id: u32,
-    /// islands folded into one small square (kept for the session only)
+    /// islands folded into one small square (folded by default after a restart)
     collapsed_islands: Vec<u32>,
     independent_tab_playback: bool,
     pub route: Route,
@@ -1162,13 +1162,16 @@ impl AppView {
         // islands whose tabs did not come back have nothing to show
         islands.retain(|i| tabs.iter().any(|t| t.island == Some(i.id)));
         let next_island_id = islands.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        // после перезапуска все острова свёрнуты в квадратики: так лента вкладок
+        // не забита чужими страницами, а развернуть нужный остров — один клик
+        let collapsed_islands: Vec<u32> = islands.iter().map(|i| i.id).collect();
         Self {
             tabs,
             active_tab,
             next_tab_id,
             islands,
             next_island_id,
-            collapsed_islands: Vec::new(),
+            collapsed_islands,
             independent_tab_playback,
             had_mini_video: false,
             route: start,
