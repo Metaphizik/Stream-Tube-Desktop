@@ -1844,7 +1844,10 @@ impl AppView {
                     if queue.iter().any(|v| v.id == vid) {
                         player(cx).update(cx, |p, _| p.replace_queue(queue, pos));
                     }
-                    if time > 1.0 {
+                    // the end of a video is not a place to resume: otherwise the tab
+                    // reopens on its last second and is written back as "finished"
+                    let known = player(cx).read(cx).duration;
+                    if time > 1.0 && (known <= 0.0 || time < known - 15.0) {
                         *start = Some(time);
                     }
                 }
