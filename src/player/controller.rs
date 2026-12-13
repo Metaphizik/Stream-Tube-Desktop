@@ -798,6 +798,25 @@ impl Player {
         }
         let live = video.is_live || self.streams.as_ref().is_some_and(|info| info.is_live);
         let position = self.mpv.as_ref().and_then(|mpv| mpv.get_f64("time-pos")).unwrap_or(self.time);
+        // A stream that reports the end seconds after opening never played: a stale resume
+        // point, a rejected byte range or a dropped connection. Saving that as "watched"
+        // would poison the position for every later attempt (the video then opens at the
+        // end and is written back as finished again), so treat it as a failed load and
+        // put the stored position back to the start.
+        let opened_ago = self.streams_fetched_at.map(|t| t.elapsed()).unwrap_or_default();
+        let jumped_to_end = !live
+            && opened_ago < std::time::Duration::from_secs(6)
+            && self.duration > 15.0
+            && position >= self.duration - 5.0;
+        if jumped_to_end {
+            self.eof = false;
+            self.time = 0.0;
+            self.error = Some("The stream ended right after it started. Press retry.".into());
+            store::history_progress_queued(&video.id, 0.0, self.duration, true);
+            self.sync_idle(cx);
+            cx.notify();
+            return;
+        }
         // a live stream has no start to loop back to (youtube.com offers no Loop there)
         let looping = self.loop_video && !live;
         if live && self.live_rejoins < 5 {

@@ -1367,7 +1367,9 @@ pub fn resume_position(video_id: &str) -> Option<f64> {
         return None;
     }
     let (progress, duration) = playback_position(video_id)?;
-    (progress > 10.0 && (duration <= 0.0 || progress < duration - 15.0)).then_some(progress)
+    // без известной длительности продолжать с сохранённого места нельзя: позиция может
+    // оказаться больше длительности, и плеер прыгнет в самый конец
+    (progress > 10.0 && duration > 0.0 && progress < duration - 15.0).then_some(progress)
 }
 
 pub fn history_merge_remote(
