@@ -1355,6 +1355,10 @@ impl Player {
                         // default caption
                         let s = store::settings_snapshot();
                         let resume = start.or_else(|| s.resume_playback.then(|| store::resume_position(&id)).flatten());
+                        // A position at the very end (a tab that finished, a stale mark) is not a
+                        // place to resume: the video would open on its last seconds, end at once and
+                        // be written back as watched. Drop such a position and start from the top.
+                        let resume = resume.filter(|r| !(p.duration > 15.0 && *r >= p.duration - 15.0));
                         p.caption = if s.captions_enabled {
                             p.streams.as_ref().and_then(|i| pick_caption(i, &s.captions_lang))
                         } else {
@@ -1456,7 +1460,7 @@ impl Player {
         let Some(id) = self.video.as_ref().map(|v| v.id.clone()) else { return };
         streams::invalidate(&id);
         let serial = self.load_serial;
-        let resume = (self.time > 1.0).then_some(self.time);
+        let resume = (self.time > 1.0 && !(self.duration > 15.0 && self.time >= self.duration - 15.0)).then_some(self.time);
         cx.spawn(async move |this, cx| {
             let res = blocking(move || streams::ytdlp_streams(&id)).await;
             let _ = this.update(cx, |p, cx| {
