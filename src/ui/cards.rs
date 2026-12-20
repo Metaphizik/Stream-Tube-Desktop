@@ -659,10 +659,22 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
 }
 
 pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
+    shorts_card_in(v, None, width, cx)
+}
+
+/// A Short from a channel's own Shorts tab: the Shorts player then swipes
+/// through that channel's Shorts only.
+pub fn channel_shorts_card(v: &VideoItem, channel: &str, width: Pixels, cx: &mut App) -> AnyElement {
+    shorts_card_in(v, Some(channel), width, cx)
+}
+
+fn shorts_card_in(v: &VideoItem, channel: Option<&str>, width: Pixels, cx: &mut App) -> AnyElement {
     let p = pal(cx);
     let (title, thumb) = branded(v, cx);
     let route = if store::settings_snapshot().shorts_in_player {
         watch_route(v)
+    } else if let Some(channel) = channel {
+        Route::ChannelShorts { channel: channel.to_string(), id: Some(v.id.clone()) }
     } else {
         Route::Shorts(Some(v.id.clone()))
     };

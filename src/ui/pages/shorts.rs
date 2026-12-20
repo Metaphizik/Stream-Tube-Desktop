@@ -37,6 +37,9 @@ pub struct ShortsPage {
     continuation: Option<String>,
     /// `true` while the reel sequence feeds the list (its continuation is a reel token)
     reel_feed: bool,
+    /// set when opened from a channel's own Shorts tab: the list stays inside that
+    /// channel and its grid's continuation feeds it
+    channel: Option<String>,
     /// title / channel / comments token per Short (the feed only carries ids)
     meta: HashMap<String, WatchInfo>,
     show_comments: bool,
@@ -56,7 +59,7 @@ pub struct ShortsPage {
 }
 
 impl ShortsPage {
-    pub fn new(start: Option<String>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(start: Option<String>, channel: Option<String>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let playback = player(cx);
         let sub = cx.subscribe(&playback, |this: &mut Self, pl, ev: &PlayerEvent, cx| {
             if matches!(ev, PlayerEvent::Loaded) {
@@ -96,6 +99,7 @@ impl ShortsPage {
             wheel_used: false,
             continuation: None,
             reel_feed: false,
+            channel: channel.clone(),
             meta: HashMap::new(),
             show_comments: false,
             rating_pop: (0, 0),
@@ -129,6 +133,28 @@ impl ShortsPage {
         };
         cx.spawn(async move |this, cx| {
             let res = blocking(move || {
+                // a channel's own Shorts tab: the channel's grid is the whole list
+                if let Some(cid) = channel {
+                    if let Ok(cp) = innertube::channel(&cid, Some(crate::feed::SHORTS_TAB)) {
+                        let items: Vec<VideoItem> = cp
+                            .page
+                            .items
+                            .into_iter()
+                            .filter_map(|i| match i {
+                                Item::Video(mut v) => {
+                                    v.is_short = true;
+                                    v.channel_id.get_or_insert(cid.clone());
+                                    Some(v)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if !items.is_empty() {
+                            return (items, cp.page.continuation, false);
+                        }
+                    }
+                    return (Vec::new(), None, false);
+                }
                 // YouTube's own Shorts sequence: follow on from the opened/playing Short when present,
                 // otherwise the account's recommendations or the last Short watched
                 let seed = initial_id.or_else(|| {
@@ -168,6 +194,43 @@ impl ShortsPage {
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 let s = store::settings_snapshot();
+                if let Some(cid) = this.channel.clone() {
+                    // only this channel's Shorts, and the opened one keeps its place in
+                    // the channel's order so scrolling up shows the Shorts above it
+                    let start = this.list.first().cloned();
+                    let mut items: Vec<VideoItem> = res
+                        .0
+                        .into_iter()
+                        .filter(|v| v.channel_id.as_deref().map_or(true, |c| c == cid))
+                        .filter(|v| !store::is_filtered(&VideoItem { is_short: false, ..v.clone() }, &s))
+                        .collect();
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    items.retain(|v| seen.insert(v.id.clone()));
+                    for v in items.iter_mut() {
+                        if let Some(old) = this.list.iter().find(|o| o.id == v.id) {
+                            if v.title.trim().is_empty() {
+                                v.title = old.title.clone();
+                            }
+                            if v.channel_name.is_empty() {
+                                v.channel_name = old.channel_name.clone();
+                            }
+                            if v.channel_avatar.is_none() {
+                                v.channel_avatar = old.channel_avatar.clone();
+                            }
+                        }
+                    }
+                    if let Some(start) = start {
+                        match items.iter().position(|v| v.id == start.id) {
+                            Some(pos) => this.idx = pos,
+                            None => items.insert(0, start),
+                        }
+                    }
+                    this.list = items;
+                    this.continuation = res.1;
+                    this.reel_feed = false;
+                    cx.notify();
+                    return;
+                }
                 let mut seen: std::collections::HashSet<String> = this.list.iter().map(|v| v.id.clone()).collect();
                 for v in res.0 {
                     if !store::is_filtered(&VideoItem { is_short: false, ..v.clone() }, &s) && seen.insert(v.id.clone()) {
@@ -239,9 +302,27 @@ impl ShortsPage {
         if self.idx + 3 >= self.list.len() {
             if let Some(tok) = self.continuation.take() {
                 let reel = self.reel_feed;
+                let channel = self.channel.clone();
                 cx.spawn(async move |this, cx| {
                     let res = blocking(move || {
-                        if reel {
+                        if let Some(cid) = channel {
+                            // the next page of that channel's Shorts grid
+                            innertube::browse_continue(&tok).map(|p| {
+                                let items = p
+                                    .items
+                                    .into_iter()
+                                    .filter_map(|i| match i {
+                                        Item::Video(mut v) => {
+                                            v.is_short = true;
+                                            v.channel_id.get_or_insert(cid.clone());
+                                            Some(v)
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                (items, p.continuation)
+                            })
+                        } else if reel {
                             innertube::shorts_feed(Some(&tok), None)
                         } else {
                             innertube::search_continue(&tok).map(|p| {
@@ -265,7 +346,24 @@ impl ShortsPage {
                         let _ = this.update(cx, |t, cx| {
                             t.continuation = cont;
                             let settings = store::settings_snapshot();
-                            for v in items {
+                            let channel = t.channel.clone();
+                            let known = t.list.iter().find(|v| !v.channel_name.is_empty()).map(|v| (v.channel_name.clone(), v.channel_avatar.clone()));
+                            for mut v in items {
+                                // never leave the channel's own Shorts
+                                if let Some(cid) = channel.as_deref() {
+                                    if v.channel_id.as_deref().is_some_and(|c| c != cid) {
+                                        continue;
+                                    }
+                                    v.channel_id.get_or_insert(cid.to_string());
+                                    if let Some((name, avatar)) = &known {
+                                        if v.channel_name.is_empty() {
+                                            v.channel_name = name.clone();
+                                        }
+                                        if v.channel_avatar.is_none() {
+                                            v.channel_avatar = avatar.clone();
+                                        }
+                                    }
+                                }
                                 if !t.list.iter().any(|x| x.id == v.id) && !store::is_filtered(&VideoItem { is_short: false, ..v.clone() }, &settings) {
                                     t.list.push(v);
                                 }

@@ -17,6 +17,8 @@ pub enum Route {
     Home,
     Explore(usize),
     Shorts(Option<String>),
+    /// a channel's own Shorts tab: swiping stays inside that channel
+    ChannelShorts { channel: String, id: Option<String> },
     Subscriptions,
     Channels,
     History,
@@ -35,7 +37,7 @@ impl Route {
         match self {
             Route::Home => t("Home").into(),
             Route::Explore(i) => innertube::EXPLORE.get(*i).map(|e| t(e.0).to_string()).unwrap_or_default(),
-            Route::Shorts(_) => "Shorts".into(),
+            Route::Shorts(_) | Route::ChannelShorts { .. } => "Shorts".into(),
             Route::Subscriptions => t("Subscriptions").into(),
             Route::Channels => t("Channels").into(),
             Route::History => t("History").into(),
@@ -197,6 +199,17 @@ mod link_tests {
         assert_eq!(parse_link_time("1h2m3s"), Some(3723.0));
         assert_eq!(parse_link_time("abc"), None);
     }
+
+    #[test]
+    fn saved_shorts_route_still_reads_and_channel_shorts_round_trips() {
+        // tabs saved before the channel Shorts route existed keep restoring
+        let old: Route = serde_json::from_str("{\"Shorts\":\"abc\"}").unwrap();
+        assert_eq!(old, Route::Shorts(Some("abc".into())));
+        let r = Route::ChannelShorts { channel: "UC1".into(), id: Some("v1".into()) };
+        let back: Route = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+        assert_eq!(r.title(), "Shorts");
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +280,7 @@ pub(crate) fn return_to_player_tab(route: Route, player: &Entity<Player>, window
     let video = match &route {
         Route::Watch { id, .. } => Some(id.clone()),
         Route::Shorts(id) => id.clone(),
+        Route::ChannelShorts { id, .. } => id.clone(),
         _ => None,
     };
     app.update(cx, |a, cx| {
@@ -289,7 +303,7 @@ pub(crate) fn return_to_player_tab(route: Route, player: &Entity<Player>, window
 /// youtube.com stops a Short when you leave the Shorts page (for anything but a
 /// video): it doesn't play on in the mini player.
 fn pause_short_on_leave(old: &Route, new: &Route, cx: &mut App) {
-    if matches!(old, Route::Shorts(_)) && !matches!(new, Route::Shorts(_) | Route::Watch { .. }) {
+    if matches!(old, Route::Shorts(_) | Route::ChannelShorts { .. }) && !matches!(new, Route::Shorts(_) | Route::ChannelShorts { .. } | Route::Watch { .. }) {
         player(cx).update(cx, |p, cx| {
             if p.video.as_ref().is_some_and(|v| v.is_short) && !p.paused {
                 p.set_paused(true, cx);
@@ -302,7 +316,7 @@ fn pause_short_on_leave(old: &Route, new: &Route, cx: &mut App) {
 /// Whether leaving `from` for `to` stops the video instead of keeping it in the
 /// mini player (#282).
 fn stops_instead_of_miniplayer(miniplayer: bool, from: &Route, to: &Route) -> bool {
-    !miniplayer && matches!(from, Route::Watch { .. }) && !matches!(to, Route::Watch { .. } | Route::Shorts(_))
+    !miniplayer && matches!(from, Route::Watch { .. }) && !matches!(to, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. })
 }
 
 /// The explicit Miniplayer action and an open PiP window are requests to keep
@@ -317,7 +331,7 @@ fn stop_on_leave_needed(miniplayer: bool, explicit: bool, pip: bool, music: bool
 /// keeps its own video).
 fn stops_closed_tab(miniplayer: bool, active: &Route, closed_video: Option<&str>, playing: Option<&str>) -> bool {
     !miniplayer
-        && !matches!(active, Route::Watch { .. } | Route::Shorts(_))
+        && !matches!(active, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. })
         && closed_video.is_some()
         && closed_video == playing
 }
@@ -1399,7 +1413,7 @@ impl Render for Shell {
         // for (fullscreen always shows the video)
         let has_slot = match a.route {
             Route::Watch { .. } => !music.on || music.video || cx.global::<UiState>().fullscreen,
-            Route::Shorts(_) => true,
+            Route::Shorts(_) | Route::ChannelShorts { .. } => true,
             _ => false,
         };
         let clip = cx.global::<crate::ui::slot::PageClip>().0.clone();
@@ -1506,7 +1520,7 @@ impl AppView {
     /// skipped: going back to one would load that video instead (#321).
     fn leave_to_mini_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.explicit_miniplayer = true;
-        while matches!(self.history.last(), Some((Route::Watch { .. } | Route::Shorts(_), _))) {
+        while matches!(self.history.last(), Some((Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. }, _))) {
             self.history.pop();
         }
         if self.history.is_empty() {
@@ -1519,7 +1533,7 @@ impl AppView {
     /// A video page on screen ends the explicit mini-player session: leaving that
     /// page again follows the setting again.
     fn note_video_page(&mut self) {
-        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. }) {
             self.explicit_miniplayer = false;
         }
     }
@@ -1577,7 +1591,7 @@ impl AppView {
     /// When a video ends while another page is open, the next one plays in the mini
     /// player, like youtube.com; the watch page handles it while it's on screen.
     fn autoplay_in_mini_player(&mut self, playback: Entity<Player>, cx: &mut Context<Self>) {
-        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) || player(cx) != playback {
+        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. }) || player(cx) != playback {
             return;
         }
         if !store::settings_snapshot().autoplay_next {
@@ -1591,7 +1605,7 @@ impl AppView {
             let _ = this.update(cx, |this, cx| {
                 let p = playback.read(cx);
                 let still_ended = player(cx) == playback && p.eof && p.video.as_ref().is_some_and(|v| v.id == finished);
-                if still_ended && !matches!(this.route, Route::Watch { .. } | Route::Shorts(_)) {
+                if still_ended && !matches!(this.route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. }) {
                     crate::ui::pages::watch::play_in_mini_player(playback.clone(), next, cx);
                 }
             });
@@ -2351,11 +2365,11 @@ impl AppView {
             tab.history.clear();
             tab.forward.clear();
             tab.playback = None;
-            if matches!(tab.route, Route::Watch { .. } | Route::Shorts(_) | Route::LocalPlaylist(_)) {
+            if matches!(tab.route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. } | Route::LocalPlaylist(_)) {
                 tab.route = Route::Home;
             }
         }
-        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::LocalPlaylist(_)) {
+        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. } | Route::LocalPlaylist(_)) {
             self.route = Route::Home;
         }
         self.rebuild_page = true;
@@ -2463,7 +2477,7 @@ impl AppView {
             return;
         }
         crate::ui::slot::clear_slot(cx);
-        if cx.global::<UiState>().fullscreen && !matches!(route, Route::Watch { .. } | Route::Shorts(_)) {
+        if cx.global::<UiState>().fullscreen && !matches!(route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. }) {
             exit_fullscreen(window, cx);
         }
         // youtube.com empties the search box when you go back to Home
@@ -2623,7 +2637,7 @@ impl AppView {
                     self.route = Route::Watch { id: id.clone(), playlist: None, start: None };
                 }
             }
-            stale |= matches!(&self.route, Route::Shorts(_)) && playing.is_none();
+            stale |= matches!(&self.route, Route::Shorts(_) | Route::ChannelShorts { .. }) && playing.is_none();
         }
         if stale {
             // put back this tab's queue (the watch page keeps a queue its video is in)
@@ -2646,13 +2660,13 @@ impl AppView {
             Some(p) if !stale => p,
             _ => build_page(&self.route.clone(), window, cx),
         };
-        if matches!(self.route, Route::Shorts(_)) {
+        if matches!(self.route, Route::Shorts(_) | Route::ChannelShorts { .. }) {
             if let Ok(page) = self.page.clone().downcast::<shorts::ShortsPage>() {
                 page.update(cx, |page, cx| page.resume(cx));
             }
         }
         crate::ui::slot::clear_slot(cx);
-        if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+        if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. }) {
             exit_fullscreen(window, cx);
         }
         self.note_video_page();
@@ -2812,7 +2826,7 @@ impl AppView {
     fn tab_icon(route: &Route) -> &'static str {
         match route {
             Route::Home | Route::Explore(_) => "house",
-            Route::Shorts(_) => "zap",
+            Route::Shorts(_) | Route::ChannelShorts { .. } => "zap",
             Route::Subscriptions | Route::Channels => "tv",
             Route::History => "history",
             Route::Library | Route::LocalPlaylist(_) | Route::Playlist(_) => "list-video",
@@ -3324,7 +3338,7 @@ impl AppView {
                 self.remember_tab_video(&id, cx);
             }
             self.forward.push((cur_r, cur_p));
-            if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+            if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. }) {
                 toggle_fullscreen(window, cx);
             }
             // If we return to a watch page for a different video than is playing, rebuild it
@@ -3353,7 +3367,7 @@ impl AppView {
                 self.remember_tab_video(&id, cx);
             }
             self.history.push((cur_r, cur_p));
-            if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+            if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. }) {
                 toggle_fullscreen(window, cx);
             }
             if let Route::Watch { id, .. } = &self.route {
@@ -3922,7 +3936,7 @@ impl AppView {
         if m.control || m.platform || m.alt {
             return;
         }
-        if matches!(self.route, Route::Shorts(_)) {
+        if matches!(self.route, Route::Shorts(_) | Route::ChannelShorts { .. }) {
             if let Some(page) = self.page.clone().downcast::<shorts::ShortsPage>().ok() {
                 if k == "down" || k == "up" {
                     page.update(cx, |s, cx| s.step(if k == "down" { 1 } else { -1 }, cx));
@@ -3937,7 +3951,7 @@ impl AppView {
         // scrolling from the keyboard: PageUp/PageDown everywhere; the arrows,
         // Home/End and Space too on pages without a big player (on the watch page
         // they seek, change the volume and pause)
-        let watching = matches!(self.route, Route::Watch { .. } | Route::Shorts(_));
+        let watching = matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. });
         let scroll_key = matches!(k, "pageup" | "pagedown")
             || (!watching && matches!(k, "up" | "down" | "home" | "end"))
             || (!watching && k == "space" && player(cx).read(cx).video.is_none());
@@ -4072,7 +4086,7 @@ impl AppView {
                     // like the player's Miniplayer button: the floating window when chosen
                     exit_fullscreen(window, cx);
                     crate::ui::pip::open(cx);
-                } else if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+                } else if matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. }) {
                     exit_fullscreen(window, cx);
                     self.leave_to_mini_player(window, cx);
                 } else if let Some(v) = p.read(cx).video.clone() {
@@ -4492,7 +4506,7 @@ impl AppView {
                 .px_1()
                 .pt_1()
                 .child(rail("r-home", "house", "Home", Route::Home, route == Route::Home, cx))
-                .when(!s.hide_shorts, |d| d.child(rail("r-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_)), cx)))
+                .when(!s.hide_shorts, |d| d.child(rail("r-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_) | Route::ChannelShorts { .. }), cx)))
                 .child(rail("r-subs", "tv", "Subscriptions", Route::Subscriptions, route == Route::Subscriptions, cx))
                 .child(rail("r-you", "circle-user", "You", Route::Library, route == Route::Library, cx))
                 .child(rail("r-dl", "download", "Downloads", Route::Downloads, route == Route::Downloads, cx))
@@ -4550,7 +4564,7 @@ impl AppView {
             .pb_4()
             .overflow_y_scroll()
             .child(entry("s-home", "house", "Home", Route::Home, route == Route::Home, cx))
-            .when(!s.hide_shorts, |d| d.child(entry("s-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_)), cx)))
+            .when(!s.hide_shorts, |d| d.child(entry("s-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_) | Route::ChannelShorts { .. }), cx)))
             .child(entry("s-subs", "tv", "Subscriptions", Route::Subscriptions, route == Route::Subscriptions, cx))
             .child(sep())
             .child(Self::bind_sidebar_nav(
@@ -4725,7 +4739,7 @@ impl AppView {
         let p = pal(cx);
         let pl = player(cx);
         let video = Self::mini_video(pl.read(cx))?.clone();
-        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::ChannelShorts { .. }) {
             return None;
         }
         let id = video.id.clone();
@@ -5405,7 +5419,7 @@ impl Render for AppView {
         }
         let p = pal(cx);
         let is_watch = matches!(self.route, Route::Watch { .. });
-        let is_shorts = matches!(self.route, Route::Shorts(_));
+        let is_shorts = matches!(self.route, Route::Shorts(_) | Route::ChannelShorts { .. });
         // only on a change: writing a global notifies its observers, this view among them
         let vp = window.viewport_size();
         let tab_bar_open = self.tab_bar_visible();
@@ -5717,7 +5731,8 @@ fn build_page(route: &Route, window: &mut Window, cx: &mut App) -> AnyView {
     match route {
         Route::Home => cx.new(|cx| home::HomePage::new(0, window, cx)).into(),
         Route::Explore(i) => cx.new(|cx| home::HomePage::new(i + 1, window, cx)).into(),
-        Route::Shorts(id) => cx.new(|cx| shorts::ShortsPage::new(id.clone(), window, cx)).into(),
+        Route::Shorts(id) => cx.new(|cx| shorts::ShortsPage::new(id.clone(), None, window, cx)).into(),
+        Route::ChannelShorts { channel, id } => cx.new(|cx| shorts::ShortsPage::new(id.clone(), Some(channel.clone()), window, cx)).into(),
         Route::Subscriptions => cx.new(|cx| subscriptions::FeedPage::new(window, cx)).into(),
         Route::Channels => cx.new(|cx| subscriptions::ChannelsPage::new(window, cx)).into(),
         Route::History => cx.new(|cx| library::HistoryPage::new(window, cx)).into(),

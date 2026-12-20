@@ -385,7 +385,7 @@ impl Render for ChannelPage {
                     empty_state("video-off", "This channel has no content here", "", cx).into_any_element()
                 } else if tab_kind == "shorts" && self.searching.is_none() {
                     let (_, w) = grid_columns(width, 200.0, window.rem_size());
-                    grid(items.iter().filter_map(|i| i.as_video()).map(|v| shorts_card(v, w, cx)).collect(), width).into_any_element()
+                    grid(items.iter().filter_map(|i| i.as_video()).map(|v| channel_shorts_card(v, &d.info.id, w, cx)).collect(), width).into_any_element()
                 } else {
                     let (_, w) = grid_columns(width, 280.0, window.rem_size());
                     let mut col = div().flex().flex_col().gap_6().child(grid(items.iter().map(|i| grid_item(i, w, tab_kind == "featured" || self.searching.is_some(), cx)).collect(), width));
