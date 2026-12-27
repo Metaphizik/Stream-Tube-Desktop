@@ -141,6 +141,28 @@ fn freshen(items: Vec<Item>) -> Vec<Item> {
     fresh
 }
 
+/// What identifies an item in the feed, so the same video, channel or playlist
+/// isn't shown twice.
+fn item_key(i: &Item) -> (u8, &str) {
+    match i {
+        Item::Video(v) => (0, v.id.as_str()),
+        Item::Channel(c) => (1, c.id.as_str()),
+        Item::Playlist(p) => (2, p.id.as_str()),
+    }
+}
+
+/// Keeps the first of each item, and drops any already in `shown`. YouTube's
+/// next pages often repeat videos from earlier ones, and a feed mixed from
+/// several sources can hold the same video twice.
+fn unique(items: Vec<Item>, shown: &[Item]) -> Vec<Item> {
+    let mut seen: std::collections::HashSet<(u8, String)> =
+        shown.iter().map(|i| { let (k, id) = item_key(i); (k, id.to_owned()) }).collect();
+    items
+        .into_iter()
+        .filter(|i| { let (k, id) = item_key(i); id.is_empty() || seen.insert((k, id.to_owned())) })
+        .collect()
+}
+
 /// Where the home feed comes from, so a cached feed is only shown for the same source.
 fn feed_source() -> &'static str {
     if crate::api::web::connected() {
@@ -415,8 +437,8 @@ impl HomePage {
         if chip == 0 && !crate::incognito::active() && !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             if let Some(items) = cached_home() {
                 // the feed kept on disk may hold titles from before the language
-                // filter existed
-                let items: Vec<Item> = items
+                // filter existed, and the same video twice
+                let items: Vec<Item> = unique(items, &[])
                     .into_iter()
                     .filter(|i| match i {
                         Item::Video(v) => crate::recommend::wanted_language(&v.title),
@@ -555,7 +577,8 @@ impl HomePage {
                 }
                 crate::perf::mark("home feed fetched");
                 match res {
-                    Ok(page) => {
+                    Ok(mut page) => {
+                        page.items = unique(page.items, &[]);
                         if chip == 0 && !page.items.is_empty() {
                             save_home(&page.items);
                         }
@@ -678,9 +701,14 @@ impl HomePage {
                 }
                 this.loading_more = false;
                 if let Ok(page) = res {
-                    // the extra pages are filtered the same way: only new videos
-                    // and the extra pages follow the same taste order
-                    let extra = crate::recommend::rank(novel(page.items));
+                    // the extra pages are filtered the same way: only new videos,
+                    // no repeats of what is already on screen, and the extra pages
+                    // follow the same taste order
+                    let incoming = match this.items.ready() {
+                        Some(items) => unique(page.items, items.as_slice()),
+                        None => unique(page.items, &[]),
+                    };
+                    let extra = crate::recommend::rank(novel(incoming));
                     let empty = extra.is_empty();
                     if let Some(items) = this.items.ready_mut() {
                         Arc::make_mut(items).extend(extra);
@@ -765,7 +793,7 @@ impl Render for HomePage {
         }
         let rem = window.rem_size();
         let width = content_width(cx);
-        let (columns, card_width) = grid_columns(width, 300.0, rem);
+        let (columns, card_width) = grid_columns(width, 340.0, rem);
         let mut chips: Vec<AnyElement> = vec![
             chip(
                 "chip-all",
@@ -867,6 +895,29 @@ impl Render for HomePage {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{item_key, unique};
+    use crate::api::types::{Item, VideoItem};
 
+    fn video(id: &str) -> Item {
+        Item::Video(VideoItem { id: id.into(), ..Default::default() })
+    }
 
+    fn ids(items: &[Item]) -> Vec<&str> {
+        items.iter().map(|i| item_key(i).1).collect()
+    }
 
+    #[test]
+    fn unique_drops_repeats_within_and_across_pages() {
+        let first = unique(vec![video("a"), video("b"), video("a")], &[]);
+        assert_eq!(ids(&first), ["a", "b"]);
+        let next = unique(vec![video("b"), video("c"), video("c")], &first);
+        assert_eq!(ids(&next), ["c"]);
+    }
+
+    #[test]
+    fn unique_keeps_items_without_an_id() {
+        assert_eq!(unique(vec![video(""), video("")], &[]).len(), 2);
+    }
+}
