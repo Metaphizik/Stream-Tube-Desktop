@@ -1157,6 +1157,9 @@ fn description_link_url(command: &Value) -> Option<String> {
         }
         return Some(url);
     }
+    if let Some(url) = command.pointer("/urlEndpoint/url").and_then(Value::as_str).and_then(description_web_url) {
+        return Some(url);
+    }
     let browse = command.pointer("/browseEndpoint/browseId")?.as_str()?;
     if let Some(list) = browse.strip_prefix("VL").filter(|id| is_browse_id(id)) {
         Some(format!("https://www.youtube.com/playlist?list={list}"))
@@ -1165,6 +1168,89 @@ fn description_link_url(command: &Value) -> Option<String> {
     } else {
         None
     }
+}
+
+/// External link of a description run: only http(s), never files or script
+/// schemes, and YouTube's redirect wrapper is unwrapped to the real address
+/// (the wrapper's query holds it percent-encoded, so a link clicked inside
+/// the description carries no tracking token and no expiry).
+fn description_web_url(raw: &str) -> Option<String> {
+    let mut url = raw.trim().to_string();
+    for _ in 0..3 {
+        if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"')) {
+            return None;
+        }
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return None;
+        }
+        match unwrap_youtube_redirect(&url) {
+            Some(target) => url = target,
+            None => return Some(url),
+        }
+    }
+    None
+}
+
+/// The real destination inside `youtube.com/redirect?…&q=<url>` (and the older
+/// `youtube.com/attribution_link?…&u=<path>`), already percent-decoded.
+fn unwrap_youtube_redirect(url: &str) -> Option<String> {
+    let (before, query) = url.split_once('?')?;
+    let mut parts = before.split('/');
+    let scheme = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("https:") && !scheme.eq_ignore_ascii_case("http:") {
+        return None;
+    }
+    let _empty = parts.next()?;
+    let host = parts.next()?.to_ascii_lowercase();
+    let path = parts.next().unwrap_or_default();
+    if !(host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be") {
+        return None;
+    }
+    let key = match path {
+        "redirect" => "q=",
+        "attribution_link" => "u=",
+        _ => return None,
+    };
+    let raw = query.split('&').find_map(|kv| kv.strip_prefix(key))?;
+    let decoded = super::http::urldecode(raw);
+    if decoded.starts_with('/') {
+        Some(format!("https://www.youtube.com{decoded}"))
+    } else {
+        Some(decoded)
+    }
+}
+
+/// YouTube shortens long URLs shown in a description: the label ends in "..."
+/// ("https://example.com/very/long/pat...") while the full address travels in
+/// the run's link command.
+fn shortened_url_label(label: &str) -> bool {
+    let l = label.trim();
+    let lower = l.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://")) && (l.ends_with("...") || l.ends_with('…'))
+}
+
+/// The description text with shortened link labels replaced by the full
+/// addresses, and the links pointing at the same places in that new text.
+/// `links` are ranges into the original attributed text.
+fn full_description_links(text: &str, links: Vec<DescriptionLink>) -> (String, Vec<DescriptionLink>) {
+    if !links.iter().any(|l| shortened_url_label(text.get(l.range.clone()).unwrap_or_default())) {
+        return (text.to_string(), links);
+    }
+    let mut out = String::with_capacity(text.len() + 128);
+    let mut out_links = Vec::with_capacity(links.len());
+    let mut pos = 0;
+    for link in links {
+        let label = text.get(link.range.clone()).unwrap_or_default();
+        out.push_str(&text[pos..link.range.start]);
+        let shown = if shortened_url_label(label) { link.url.as_str() } else { label };
+        let start = out.len();
+        out.push_str(shown);
+        out_links.push(DescriptionLink { range: start..out.len(), url: link.url.clone() });
+        pos = link.range.end;
+    }
+    out.push_str(&text[pos..]);
+    (out, out_links)
 }
 
 fn description_links(attributed: &Value, text: &str) -> Vec<DescriptionLink> {
@@ -1293,8 +1379,11 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
             }
         }
         if let Some((attributed, content)) = sec.get("attributedDescription").and_then(|d| Some((d, d.get("content")?.as_str()?))) {
-            w.description = content.to_string();
-            w.description_links = description_links(attributed, content);
+            // YouTube shortens long URLs in the text itself; put the full
+            // addresses back so neither the shown text nor the click loses them
+            let (text, links) = full_description_links(content, description_links(attributed, content));
+            w.description = text;
+            w.description_links = links;
         } else {
             w.description = opt_text(sec.get("description")).unwrap_or_default();
         }
@@ -1886,6 +1975,44 @@ mod tests {
         let links = description_links(&runs, text);
         assert_eq!(links.len(), 1);
         assert_eq!(&text[links[0].range.clone()], "Video");
+    }
+
+    #[test]
+    fn shortened_description_urls_are_restored_with_query_and_anchor() {
+        let full = "https://example.com/very/long/path?utm_source=test&id=12345#anchor";
+        let short = "https://example.com/very/long/pat...";
+        let redirect = format!(
+            "https://www.youtube.com/redirect?event=video_description&redir_token=TOKEN&q={}&v=abc",
+            crate::api::http::urlencode(full)
+        );
+        let content = format!("Ссылка: {short}\n#tag");
+        // YouTube counts UTF-16 code units, not bytes
+        let start = content[..content.find(short).unwrap()].encode_utf16().count() as u64;
+        let len = short.encode_utf16().count() as u64;
+        let attributed = json!({ "content": content, "commandRuns": [
+            description_run(start, len, json!({ "urlEndpoint": { "url": redirect } })),
+        ] });
+        let (text, links) = full_description_links(&content, description_links(&attributed, &content));
+        assert_eq!(text, format!("Ссылка: {full}\n#tag"));
+        assert_eq!(links.len(), 1);
+        assert_eq!(&text[links[0].range.clone()], full);
+        assert_eq!(links[0].url, full);
+        assert!(!text.contains("..."));
+    }
+
+    #[test]
+    fn description_web_links_unwrap_redirects_and_reject_other_schemes() {
+        let full = "https://example.com/a/b?x=1&y=2#c";
+        let redirect = format!("https://www.youtube.com/redirect?redir_token=T&q={}&v=id", crate::api::http::urlencode(full));
+        assert_eq!(description_web_url(&redirect).as_deref(), Some(full));
+        assert_eq!(description_web_url(full).as_deref(), Some(full));
+        assert_eq!(description_web_url("https://www.youtube.com/attribution_link?a=x&u=%2Fwatch%3Fv%3Dabc").as_deref(), Some("https://www.youtube.com/watch?v=abc"));
+        assert_eq!(description_web_url("file:///etc/passwd"), None);
+        assert_eq!(description_web_url("javascript:alert(1)"), None);
+        assert_eq!(description_web_url("https://example.com/a b"), None);
+        // a redirect whose target is not a web address is not followed either
+        let bad = format!("https://www.youtube.com/redirect?q={}&v=id", crate::api::http::urlencode("file:///example"));
+        assert_eq!(description_web_url(&bad), None);
     }
 
     #[test]

@@ -95,7 +95,7 @@
 
 ## Сборка заново
 
-    cd M:\Hermes\streamtube-fork
+    cd M:\Hermes\projects\streamtube-fork
     %USERPROFILE%\.cargo\bin\cargo.exe build --release
 
 Результат: `target\release\streamtube.exe`. Рядом должны лежать `libmpv-2.dll`
@@ -285,3 +285,42 @@
   — во всех случаях канал MrBeast (531 млн подписчиков), ролики разные, догрузка
   следующей страницы сетки работает. Переход в Shorts из боковой панели
   (общая лента) — как прежде: `Route::Shorts(None)`, лента рекомендаций.
+
+## 16. Ссылки в описании видео больше не обрезаны
+
+`src/api/innertube.rs`, `src/ui/widgets.rs`.
+
+Что было: в описании длинные адреса показывались обрезанными, с «...» в конце.
+Например, у ролика `dflqyI2KXp0` в описании стоит «https://open.spotify.com/album/3Ze5sc...»,
+а полный адрес `https://open.spotify.com/album/3Ze5sceilAEPynqmojX3yI` в текст не попадал.
+Резал не наш код, а сам YouTube: в `attributedDescription.content` он кладёт
+сокращённую подпись, а полный адрес прячет в `commandRuns[].onTap.innertubeCommand.urlEndpoint.url`
+в виде обёртки `youtube.com/redirect?…&q=<закодированный адрес>`.
+
+Почему ломалось нажатие: `description_link_url` понимал только `watchEndpoint`
+и `browseEndpoint`, а `urlEndpoint` пропускал. Поэтому ссылку искал запасной
+разбор текста (`tokenize`) и находил обрезанный кусок «https://open.spotify.com/album/3Ze5sc»
+(причём `trim_end_matches` срезал и точки многоточия) — клик вёл на несуществующую страницу.
+
+Что сделано:
+- `description_web_url` / `unwrap_youtube_redirect` — разбор `urlEndpoint.url`:
+  только http(s), обёртка `youtube.com/redirect?…&q=` и `youtube.com/attribution_link?…&u=`
+  разворачивается в настоящий адрес (процентное декодирование), `file:`/`javascript:` отбрасываются.
+- `description_links` теперь отдаёт и внешние ссылки из `urlEndpoint` (в том числе
+  подписи-«кнопки» вида «/ twitch», которые раньше не кликались вовсе).
+- `shortened_url_label` + `full_description_links` — если подпись ссылки начинается с
+  http(s) и кончается «...», в текст описания подставляется полный адрес, а диапазоны
+  остальных ссылок пересчитываются. Итог: в описании виден полный адрес с параметрами
+  и якорем, копируется он же, клик ведёт на него же.
+- Тесты: `shortened_description_urls_are_restored_with_query_and_anchor`,
+  `description_web_links_unwrap_redirects_and_reject_other_schemes` (innertube.rs),
+  `long_description_link_with_query_and_anchor_stays_whole` (widgets.rs).
+
+Проверка: `cargo test --release` — 243 passed, 0 failed. На живых ответах innertube
+(15 роликов) 15 сокращённых адресов восстановлены целиком, у 20 подписей-«кнопок»
+появился настоящий адрес. Dev-сборка в песочнице (вторая RDP-сессия): у ролика
+`2wEbT2P3-nw` в описании видна строка
+«POB - https://poe.ninja/poe2/profile/shooooook1-1602/conquerorsofwraeclast/character/Boon_One»
+целиком, без «...». Открытие браузера по клику в песочнице не проверено: ShellExecute
+из второй сессии браузер не запускает (даже `start https://example.com` из bat там
+не открывает окно).

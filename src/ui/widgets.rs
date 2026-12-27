@@ -835,7 +835,26 @@ b…"));
         assert!(md.contains(r"[\#Playlist](<https://www.youtube.com/playlist?list=PLExample>)"));
         assert!(!md.contains("PLOutside"));
     }
+
+    #[test]
+    fn long_description_link_with_query_and_anchor_stays_whole() {
+        let url = "https://example.com/very/long/path?utm_source=test&id=12345#anchor";
+        let text = format!("Ссылка: {url}\nи ещё строка");
+        let start = text.find(url).unwrap();
+        // link from the description metadata, as the watch page builds it
+        let links = [DescriptionLink { range: start..start + url.len(), url: url.into() }];
+        let md = to_markdown(&text, &rich_text_tokens(&text, &links));
+        assert!(md.contains(&format!("(<{url}>)")), "href lost part of the url: {md}");
+        let mut escaped = String::new();
+        super::md_escape(url, &mut escaped);
+        assert!(md.contains(&format!("[{escaped}](<{url}>)")), "shown label lost part of the url: {md}");
+        // plain text without metadata: the tokenizer takes the whole address too
+        let tokens = super::tokenize(&text);
+        let found: Vec<String> = tokens.into_iter().filter_map(|(_, t)| if let super::Token::Url(u) = t { Some(u) } else { None }).collect();
+        assert_eq!(found, [url]);
+    }
 }
+
 
 /// First timestamp ("1:23", "1:02:03") mentioned in a text, in seconds.
 pub fn first_timestamp(text: &str) -> Option<f64> {
