@@ -22,6 +22,7 @@ dev/*.dll
 dev/vulkan/
 dev/err.txt
 dev/out.txt
+dev/*-run.txt
 
 # Android build outputs and signing keys (stored in GitHub Secrets for CI)
 Android/StreamTube-Android/.gradle/
